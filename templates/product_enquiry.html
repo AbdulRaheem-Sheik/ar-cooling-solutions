@@ -6,6 +6,7 @@
 {% block meta_description %}Send {{ business.name }} an enquiry for AC and HVAC products, services and spare parts in {{ business.city }}.{% endblock %}
 
 {% block head %}
+  <script src="{{ url_for('static', filename='js/enquiry-send.js') }}" defer></script>
   <script src="{{ url_for('static', filename='js/enquiry.js') }}" defer></script>
 {% endblock %}
 
@@ -57,18 +58,17 @@
     </div>
   </aside>
 
-  {# Delivered by FormSubmit. enquiry.js sends it with fetch to the inbox for the enquiry type;
-     without JavaScript the browser posts here and FormSubmit redirects to the thank-you page. #}
-  <form class="enquiry-form" method="post" action="{{ fallback_action }}" data-enquiry-form>
-    <input type="hidden" name="_subject" value="New enquiry from {{ business.name }} website">
-    <input type="hidden" name="_template" value="table">
-    <input type="hidden" name="_captcha" value="false">
-    <input type="hidden" name="_next" value="{{ site_url }}{{ url_for('enquiry_thanks') }}">
-    <input type="hidden" name="reference" value="">
-    <input type="hidden" name="enquiry_type" value="">
-    <input type="hidden" name="enquiring_about" value="">
-    <input type="hidden" name="page_link" value="">
-    {# Spam trap checked by FormSubmit: invisible to people, filled in by bots. #}
+  {# Posted to our own server (app.py enquiry_submit), which saves it, gives a reference and then
+     emails the right team. enquiry.js sends it with fetch; without JavaScript the browser posts
+     it and lands on the thank-you page. #}
+  <form class="enquiry-form" method="post" action="{{ enquiry_submit_url }}" data-enquiry-form data-thanks-url="{{ url_for('enquiry_thanks') }}" data-phone="{{ business.phone_display }}" data-phone-href="tel:{{ business.phone_e164 }}" data-whatsapp="https://wa.me/{{ business.whatsapp_number }}">
+    <input type="hidden" name="form" value="full">
+    <input type="hidden" name="submission_id" value="">
+    <input type="hidden" name="source_page" value="/enquiry/">
+    {#- The item the Enquire link pointed at (product:slug, service:slug or part:name), set by
+        enquiry.js from the link. The server uses it to name the enquiry and pick the team. -#}
+    <input type="hidden" name="item" value="">
+    {# Spam trap checked by the server: invisible to people, filled in by bots. #}
     <div class="form-trap" aria-hidden="true"><input type="text" name="_honey" tabindex="-1" autocomplete="off"></div>
 
     <div class="form-heading">
@@ -125,19 +125,13 @@
           <div class="form-field">
             <label for="visit-day">Day</label>
             <select id="visit-day" name="visit_day">
-              <option value="No preference" selected>No preference</option>
-              <option value="Today">Today</option>
-              <option value="Tomorrow">Tomorrow</option>
-              <option value="Pick a date">Pick a date</option>
+              {% for day in visit_days %}<option value="{{ day }}"{% if loop.first %} selected{% endif %}>{{ day }}</option>{% endfor %}
             </select>
           </div>
           <div class="form-field">
             <label for="visit-time">Time of day</label>
             <select id="visit-time" name="visit_time">
-              <option value="Any time" selected>Any time</option>
-              <option value="Morning (9am–12pm)">Morning (9am–12pm)</option>
-              <option value="Afternoon (12pm–4pm)">Afternoon (12pm–4pm)</option>
-              <option value="Evening (4pm–7pm)">Evening (4pm–7pm)</option>
+              {% for time_of_day in visit_times %}<option value="{{ time_of_day }}"{% if loop.first %} selected{% endif %}>{{ time_of_day }}</option>{% endfor %}
             </select>
           </div>
           <div class="form-field form-field-full" data-visit-date>
@@ -166,7 +160,7 @@
     </div>
 
     <div class="form-submit-row">
-      <p>Your enquiry is emailed to our team. We'll call you back on your mobile (or reply by email if you give one). See our <a href="{{ url_for('privacy') }}">privacy policy</a>.</p>
+      <p>Your enquiry is saved and sent to our team, and you'll get a reference number. We'll call you back on your mobile (or reply by email if you give one). See our <a href="{{ url_for('privacy') }}">privacy policy</a>.</p>
       <div class="form-actions">
         <button class="button button-primary" type="submit" value="submit">Submit enquiry {{ icon("arrow-right") }}</button>
       </div>
@@ -178,7 +172,6 @@
 <script type="application/json" id="enquiry-data">{{ {
   "items": enquiry_items,
   "categoryTypes": category_types,
-  "endpoints": enquiry_endpoints,
   "siteUrl": site_url,
   "thanksUrl": url_for("enquiry_thanks"),
   "phone": business.phone_display,

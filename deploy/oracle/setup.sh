@@ -92,6 +92,15 @@ AR_PORT=8080
 # Admin login (/admin). Disabled until both are set; password 12+ characters.
 AR_ADMIN_USERNAME=
 AR_ADMIN_PASSWORD=
+
+# Enquiries: saved in $DATA_DIR/enquiries.db, then emailed to the team for their type.
+# Teams without their own inbox use the general one. See enquiries.py.
+AR_ENQUIRIES_DB_PATH=$DATA_DIR/enquiries.db
+AR_NOTIFY_BACKEND=formsubmit
+AR_ENQUIRY_INBOX_GENERAL=enquiry@arcooling.in
+AR_ENQUIRY_INBOX_PARTS=
+AR_ENQUIRY_INBOX_SERVICE=
+AR_ENQUIRY_INBOX_COMMERCIAL=
 EOF
     echo "Created $ENV_FILE with a new secret key."
   else

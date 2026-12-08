@@ -691,6 +691,10 @@ a.contact-card:hover { transform: translateY(-3px); border-color: var(--ring); b
 .form-errors { margin-bottom: 22px; padding: 14px 18px; border: 1px solid #f3c8c4; border-radius: var(--r-sm); background: #fff4f2; color: #7a2a24; font-size: 12px; }
 .form-errors p { margin-bottom: 4px; font-weight: 700; }
 .form-errors ul { margin: 0; padding-left: 20px; }
+.form-errors a { color: inherit; text-decoration: underline; }
+/* A message under a field the server asked the customer to correct. */
+.field-error { margin: 6px 0 0; color: #a3261d; font-size: 12px; font-weight: 600; }
+.enquiry-form [aria-invalid="true"] { border-color: #d6493e; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px 18px; }
 .form-field { min-width: 0; display: grid; align-content: start; gap: 8px; }
 .form-field-full { grid-column: 1 / -1; }

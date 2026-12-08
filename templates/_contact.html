@@ -44,13 +44,13 @@
       </div>
     </div>
 
-    {# Quick enquiry, delivered by FormSubmit like the full form on /enquiry/. static/js/contact.js
-       sends it with fetch; without JavaScript the browser posts it and FormSubmit redirects. #}
-    <form class="enquiry-form contact-form reveal" method="post" action="{{ contact_fallback_action }}" data-contact-form data-endpoint="{{ contact_endpoint }}" data-thanks-url="{{ url_for('enquiry_thanks') }}" data-phone="{{ business.phone_display }}">
-      <input type="hidden" name="_subject" value="New enquiry from {{ business.name }} website">
-      <input type="hidden" name="_template" value="table">
-      <input type="hidden" name="_captcha" value="false">
-      <input type="hidden" name="_next" value="{{ site_url }}{{ url_for('enquiry_thanks') }}">
+    {# Quick enquiry. Like the full form on /enquiry/, it posts to our own server, which saves it
+       and gives a reference before emailing the team (app.py enquiry_submit). static/js/contact.js
+       sends it with fetch; without JavaScript the browser posts it and is sent to the thank-you page. #}
+    <form class="enquiry-form contact-form reveal" method="post" action="{{ enquiry_submit_url }}" data-contact-form data-thanks-url="{{ url_for('enquiry_thanks') }}" data-phone="{{ business.phone_display }}" data-phone-href="tel:{{ business.phone_e164 }}" data-whatsapp="https://wa.me/{{ business.whatsapp_number }}">
+      <input type="hidden" name="form" value="quick">
+      <input type="hidden" name="submission_id" value="">
+      <input type="hidden" name="source_page" value="/">
       <div class="form-trap" aria-hidden="true"><input type="text" name="_honey" tabindex="-1" autocomplete="off"></div>
 
       <div class="form-heading">
@@ -96,7 +96,7 @@
       </div>
 
       <div class="form-submit-row">
-        <p>Your enquiry is emailed to our team. We'll call you back on your mobile (or reply by email if you give one). See our <a href="{{ url_for('privacy') }}">privacy policy</a>.</p>
+        <p>Your enquiry is saved and sent to our team, and you'll get a reference number. We'll call you back on your mobile (or reply by email if you give one). See our <a href="{{ url_for('privacy') }}">privacy policy</a>.</p>
         <div class="form-actions">
           <button class="button button-primary" type="submit">Send enquiry {{ icon("arrow-right") }}</button>
         </div>
@@ -104,4 +104,5 @@
     </form>
   </div>
 </section>
+<script src="{{ url_for('static', filename='js/enquiry-send.js') }}" defer></script>
 <script src="{{ url_for('static', filename='js/contact.js') }}" defer></script>

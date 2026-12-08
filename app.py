@@ -1,9 +1,14 @@
 import hashlib
 import html
 import json
+import logging
 import os
+import re
 import secrets
-from datetime import date
+import sqlite3
+import threading
+import time
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -18,36 +23,18 @@ load_dotenv(BASE_DIR / ".env")
 # Content (products, services, spare parts, compressor models, home page items) lives in a
 # SQLite database (store.py), first filled from the JSON files in data/.
 import store  # noqa: E402  (after load_dotenv, so AR_DATABASE_PATH from .env applies)
+import enquiries  # noqa: E402  (saved customer enquiries and their team notifications)
 
-# The live site is static (GitHub Pages), built by tools/build_static.py.
+# Log lines (e.g. "Enquiry AR-... saved") go to the server's journal. They never contain
+# customers' details: see enquiries.py.
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+
+# Public address of the site (sitemap, share links and the Page row in enquiry emails).
 SITE_URL = os.environ.get("AR_SITE_URL", "https://arcooling.in").rstrip("/")
-# Enquiries are delivered by FormSubmit (https://formsubmit.co, free): the visitor's browser
-# sends the form to formsubmit.co, which emails it to the inbox below as a table. The very
-# first submission makes FormSubmit email that inbox a one-time "Activate form" link.
-# Each enquiry type can go to its own inbox; currently they all go to enquiry@arcooling.in.
-ENQUIRY_INBOXES = {
-    "product": "enquiry@arcooling.in",
-    "spare": "enquiry@arcooling.in",
-    "service": "enquiry@arcooling.in",
-    "general": "enquiry@arcooling.in",
-}
-# Optional: after activation, FormSubmit's email offers a random-string alias for the inbox.
-# Listing it here keeps the real address out of the page source (fewer spam bots).
-FORMSUBMIT_ALIASES = {
-    # "enquiry@arcooling.in": "the-random-string-from-formsubmit",
-}
-
-
-def formsubmit_endpoint(email, ajax=True):
-    """FormSubmit URL for an inbox: /ajax/ for the browser script, plain for the no-JavaScript form."""
-    target = FORMSUBMIT_ALIASES.get(email, email)
-    return f"https://formsubmit.co/{'ajax/' if ajax else ''}{target}"
-
-
-def get_enquiry_endpoints():
-    """Where each enquiry type is sent."""
-    return {kind: formsubmit_endpoint(email) for kind, email in ENQUIRY_INBOXES.items()}
-
+# Enquiries: both forms post to /enquiry/submit/ on this server (enquiry_submit below). The
+# enquiry is checked, saved in the enquiries database, and only then emailed to the right team
+# (enquiries.py). Which inbox each team uses is set on the server (AR_ENQUIRY_INBOX_*); any
+# team without its own inbox uses the general one.
 
 # Admin edits the content database. It is not part of the static site, so it only works
 # where the Flask app itself runs. It has no built-in default login: it stays disabled
@@ -56,7 +43,6 @@ ADMIN_USERNAME = os.environ.get("AR_ADMIN_USERNAME", "").strip()
 ADMIN_PASSWORD = os.environ.get("AR_ADMIN_PASSWORD", "")
 ADMIN_MIN_PASSWORD_LENGTH = 12
 ADMIN_ENABLED = bool(ADMIN_USERNAME) and len(ADMIN_PASSWORD) >= ADMIN_MIN_PASSWORD_LENGTH
-
 
 def get_product_types():
     return store.all_records("products")
@@ -171,6 +157,9 @@ BUSINESS = {
     "phone2_display": "+91 88010 31846",
     "phone2_e164": "+918801031846",
     "whatsapp_number": "918801381405",
+    # A promised call-back time shown after an enquiry, e.g. "within 2 working hours". Leave
+    # empty until the business has agreed one it can always keep: then no time is promised.
+    "callback_window": "",
     "email": "enquiry@arcooling.in",
     # Opening hours, shown across the site. Keep opening_days / opens / closes in step
     # (they are given to Google in the home page's structured data).
@@ -493,9 +482,8 @@ def inject_site_settings():
         "og_banner": OG_BANNER,
         "social_profiles": get_social_profiles(),
         "nav_menus": get_nav_menus(),
-        # The quick enquiry form in the contact section (see static/js/contact.js).
-        "contact_endpoint": formsubmit_endpoint(ENQUIRY_INBOXES["general"]),
-        "contact_fallback_action": formsubmit_endpoint(ENQUIRY_INBOXES["general"], ajax=False),
+        # Where both enquiry forms post (see static/js/contact.js and enquiry.js).
+        "enquiry_submit_url": url_for("enquiry_submit"),
     }
 
 
@@ -763,7 +751,45 @@ def admin_dashboard():
         spares=spare_entries,
         compressor_brands=get_compressor_brands(),
         services=get_services(),
+        enquiry_counts=enquiries.counts(),
     )
+
+
+@app.get("/admin/enquiries", strict_slashes=False)
+@admin_required
+def admin_enquiries():
+    status = request.args.get("status")
+    if status not in {"failed", "pending", "sent"}:
+        status = None
+    return render_template(
+        "admin_enquiries.html",
+        business=BUSINESS,
+        rows=enquiries.recent(300, status),
+        status=status,
+        counts=enquiries.counts(),
+        queue_label=enquiries.queue_label,
+        notify_backend=enquiries.backend(),
+        email_rows=enquiries.email_rows,
+        message=session.pop("enquiry_admin_message", None),
+    )
+
+
+@app.post("/admin/enquiries/<reference>/retry")
+@admin_required
+def admin_enquiry_retry(reference):
+    if REFERENCE_PATTERN.fullmatch(reference) and enquiries.get(reference):
+        sent = enquiries.notify(reference)
+        session["enquiry_admin_message"] = (f"{reference}: email sent." if sent
+                                            else f"{reference}: the email failed again. See the error below.")
+    return redirect(url_for("admin_enquiries", status=request.args.get("status")))
+
+
+@app.post("/admin/enquiries/retry-failed")
+@admin_required
+def admin_enquiries_retry_failed():
+    sent, failed = enquiries.retry_failed()
+    session["enquiry_admin_message"] = f"Sent {sent} waiting email(s); {failed} still failing."
+    return redirect(url_for("admin_enquiries"))
 
 
 ADMIN_DISABLED_MESSAGE = (
@@ -854,8 +880,8 @@ def admin_save(collection, item_name):
 
 @app.get("/enquiry/")
 def product_enquiry():
-    """The enquiry form. It is static: the browser fills it in from the link's query string
-    and sends it to FormSubmit, which emails it to the enquiry inbox."""
+    """The enquiry form. The browser fills it in from the link's query string (so the page
+    can be cached and built statically) and posts it to enquiry_submit."""
     product_categories = get_product_categories()
     service_categories = get_service_categories()
     return render_template(
@@ -866,17 +892,266 @@ def product_enquiry():
         spare_categories=SPARE_ENQUIRY_CATEGORIES,
         category_types={c: get_enquiry_type(c) for c in product_categories + service_categories + SPARE_ENQUIRY_CATEGORIES},
         enquiry_items=get_enquiry_items(),
-        enquiry_endpoints=get_enquiry_endpoints(),
-        fallback_action=formsubmit_endpoint(ENQUIRY_INBOXES["general"], ajax=False),
+        visit_days=VISIT_DAYS,
+        visit_times=VISIT_TIMES,
     )
 
 
 @app.get("/enquiry/thank-you/")
 def enquiry_thanks():
-    return render_template("enquiry_thanks.html", business=BUSINESS)
+    # ?ref= shows the reference after a no-JavaScript submission; only a real reference
+    # pattern is shown, never other text from the address.
+    reference = request.args.get("ref", "")
+    if not REFERENCE_PATTERN.fullmatch(reference):
+        reference = ""
+    return render_template("enquiry_thanks.html", business=BUSINESS, reference=reference)
 
 
-PRIVACY_UPDATED = "17 November 2026"   # change when the privacy policy text changes
+# ---- Receiving enquiries ------------------------------------------------------------------
+# Both forms post here. The order matters: check -> save -> answer the customer -> email the
+# team. The customer only hears "received" once the enquiry is saved; if the team's email then
+# fails, the enquiry stays in the database marked "failed" for a retry from /admin/enquiries.
+
+REFERENCE_PATTERN = re.compile(r"AR-\d{6}-\d{4}")
+SUBMISSION_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{16,64}")
+PHONE_PATTERN = re.compile(r"[0-9+()\- ]{7,24}")
+EMAIL_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+# Quick enquiry ("Looking for"): (enquiry type, team). A new system can be a home or a
+# commercial job; the service & installation team takes it and passes commercial work on.
+QUICK_TOPICS = {
+    "Service": ("service", "service"),
+    "Product": ("product", "service"),
+    "Spare part": ("spare", "parts"),
+    "AMC": ("service", "commercial"),
+    "Other": ("general", "general"),
+}
+# Product families sold as commercial / central systems (see PRODUCT_FAMILIES).
+COMMERCIAL_PRODUCT_FAMILIES = {"light-commercial-products", "central-products"}
+# Services handled by the commercial HVAC & AMC team: AMCs, and the "commercial" group.
+COMMERCIAL_SERVICE_SLUGS = {"maintenance"}
+COMMERCIAL_SERVICE_GROUPS = {"commercial"}
+
+VISIT_DAYS = ("No preference", "Today", "Tomorrow", "Pick a date")
+VISIT_TIMES = ("Any time", "Morning (9am–12pm)", "Afternoon (12pm–4pm)", "Evening (4pm–7pm)")
+
+FIELD_LIMITS = {"name": 120, "phone": 24, "email_address": 254, "company": 150, "area": 120,
+                "details": 1000, "comments": 1000, "message": 1000}
+
+
+def service_queue(service):
+    if service.get("slug") in COMMERCIAL_SERVICE_SLUGS or service.get("group") in COMMERCIAL_SERVICE_GROUPS:
+        return "commercial"
+    return "service"
+
+
+def product_queue(product):
+    return "commercial" if product.get("family") in COMMERCIAL_PRODUCT_FAMILIES else "service"
+
+
+def route_full_enquiry(item_key, category):
+    """(enquiry type, team, what it's about) for the enquiry form, from the item its link
+    pointed at (product:, service:, part:) or, without one, the chosen category."""
+    if item_key:
+        kind, _, name = item_key.partition(":")
+        if kind == "product" and (product := get_product(name)):
+            return "product", product_queue(product), product["name"]
+        if kind == "service" and (service := get_service(name)):
+            return "service", service_queue(service), service["name"]
+        if kind == "part":
+            return "spare", "parts", name
+    enquiry_type = get_enquiry_type(category)
+    if enquiry_type == "spare":
+        return "spare", "parts", category
+    if enquiry_type == "service":
+        service = next(s for s in get_services() if s["name"] == category)
+        return "service", service_queue(service), category
+    if enquiry_type == "product":
+        product = next(p for p in get_product_types() if p["name"] == category)
+        return "product", product_queue(product), category
+    return "general", "general", "General enquiry"
+
+
+def visit_time_text(day, time_of_day, picked):
+    """One readable line for the team, e.g. "Tomorrow (Wed 9 Dec), Morning (9am–12pm)".
+    Today/Tomorrow get the real date because the team may read it the next day."""
+    if day == "No preference" and time_of_day == "Any time":
+        return ""
+    today = datetime.now(enquiries.IST).date()
+    if day == "Today":
+        day_text = f"Today ({today:%a} {today.day} {today:%b})"
+    elif day == "Tomorrow":
+        tomorrow = today + timedelta(days=1)
+        day_text = f"Tomorrow ({tomorrow:%a} {tomorrow.day} {tomorrow:%b})"
+    elif day == "Pick a date" and picked:
+        day_text = f"{picked:%a} {picked.day} {picked:%b %Y}"
+    else:
+        day_text = "Any day"
+    return f"{day_text}, {'any time' if time_of_day == 'Any time' else time_of_day}"
+
+
+def clean_text(value, limit, multiline=False):
+    """Trimmed text with control characters removed (newlines kept in multi-line boxes)."""
+    text = str(value or "")
+    allowed = "\n" if multiline else ""
+    text = "".join(ch for ch in text if ch >= " " or ch in allowed).strip()
+    return text, len(text) > limit
+
+
+def check_enquiry(data):
+    """Check a submitted enquiry the same way the browser does (it can be bypassed).
+    Returns (enquiry, errors): errors maps a form field name to a plain-English message."""
+    errors = {}
+
+    def text(name, required=False, multiline=False, message=None):
+        value, too_long = clean_text(data.get(name), FIELD_LIMITS[name], multiline)
+        if required and not value:
+            errors[name] = message or "Please fill this in."
+        elif too_long:
+            errors[name] = f"Please keep this under {FIELD_LIMITS[name]} characters."
+        return value
+
+    form = "quick" if data.get("form") == "quick" else "full"
+    name = text("name", required=True, message="Please enter your name.")
+    phone = text("phone", required=True, message="Please enter your mobile number.")
+    if phone and "phone" not in errors:
+        digits = sum(ch.isdigit() for ch in phone)
+        if not PHONE_PATTERN.fullmatch(phone) or not 7 <= digits <= 15:
+            errors["phone"] = "Please enter a valid mobile number (digits, spaces and + ( ) - only)."
+    email = text("email_address")
+    if email and "email_address" not in errors and not EMAIL_PATTERN.fullmatch(email):
+        errors["email_address"] = "Please enter a valid email address, or leave it empty."
+
+    enquiry = {"form": form, "name": name, "phone": phone, "email": email}
+
+    if form == "quick":
+        topic = str(data.get("topic") or "")
+        message = text("message", required=True, multiline=True, message="Please tell us what you need.")
+        if topic not in QUICK_TOPICS:
+            errors["topic"] = "Please choose what you're looking for."
+            topic = "Other"
+        enquiry_type, queue = QUICK_TOPICS[topic]
+        enquiry.update(enquiry_type=enquiry_type, queue=queue, category=topic, details=message,
+                       enquiring_about=f"Quick enquiry: {topic}")
+    else:
+        categories = set(get_product_categories()) | set(get_service_categories()) | set(SPARE_ENQUIRY_CATEGORIES) | {"Other"}
+        category = str(data.get("category") or "")
+        if category not in categories:
+            errors["category"] = "Please choose an enquiry category."
+            category = "Other"
+        item_key = str(data.get("item") or "")
+        if item_key and item_key not in get_enquiry_items():
+            item_key = ""   # an old or edited link: keep the enquiry, just without the item card
+        day = str(data.get("visit_day") or "No preference")
+        time_of_day = str(data.get("visit_time") or "Any time")
+        if day not in VISIT_DAYS:
+            day = "No preference"
+        if time_of_day not in VISIT_TIMES:
+            time_of_day = "Any time"
+        picked = None
+        if day == "Pick a date":
+            today = datetime.now(enquiries.IST).date()
+            try:
+                picked = date.fromisoformat(str(data.get("visit_date") or ""))
+            except ValueError:
+                errors["visit_date"] = "Choose a date, or pick another day option."
+            else:
+                if not today <= picked <= today + timedelta(days=30):
+                    errors["visit_date"] = "Choose a date within the next 30 days."
+        enquiry_type, queue, about = route_full_enquiry(item_key, category)
+        enquiry.update(
+            enquiry_type=enquiry_type, queue=queue, enquiring_about=about, item_key=item_key, category=category,
+            details=text("details", multiline=True), comments=text("comments", multiline=True),
+            area=text("area"), company=text("company"),
+            visit_time=visit_time_text(day, time_of_day, picked),
+        )
+
+    source = str(data.get("source_page") or "")
+    enquiry["source_page"] = source[:300] if source.startswith("/") and not source.startswith("//") else ""
+    return enquiry, errors
+
+
+class RateLimiter:
+    """At most `limit` enquiries per visitor address in `window` seconds, held in memory only
+    (nothing about visitors is stored). Stops a script flooding the inbox; a real customer
+    never gets near it."""
+
+    def __init__(self, limit, window):
+        self.limit, self.window = limit, window
+        self.hits = {}
+        self.lock = threading.Lock()
+
+    def allow(self, key):
+        now = time.monotonic()
+        with self.lock:
+            recent = [t for t in self.hits.get(key, ()) if now - t < self.window]
+            if len(self.hits) > 5000:   # forget old visitors so memory stays small
+                self.hits = {k: v for k, v in self.hits.items() if v and now - v[-1] < self.window}
+            allowed = len(recent) < self.limit
+            if allowed:
+                recent.append(now)
+            self.hits[key] = recent
+            return allowed
+
+
+# Generous, because many phones on one mobile network can share an internet address.
+enquiry_rate_limit = RateLimiter(limit=30, window=600)
+
+ENQUIRY_FAILED_MESSAGE = ("Sorry, we couldn't save your enquiry just now. Your details are still in the form: "
+                          "please try again in a minute, or call or WhatsApp us.")
+
+
+def same_site_request():
+    """Refuse posts made from other websites' pages (spam). Browsers send Origin with a POST;
+    a request without one (an old browser, or no JavaScript) is allowed."""
+    origin = request.headers.get("Origin")
+    if not origin or origin == "null":
+        return origin != "null"
+    return origin.rstrip("/") in {SITE_URL, request.host_url.rstrip("/")}
+
+
+@app.post("/enquiry/submit/")
+@csrf.exempt   # public form on cached pages: protected by the same-site check, rate limit and spam trap
+def enquiry_submit():
+    wants_json = request.is_json
+    data = (request.get_json(silent=True) if wants_json else request.form) or {}
+
+    def answer(status, **body):
+        if wants_json:
+            return {"ok": status < 300, **body}, status
+        if status < 300:
+            return redirect(url_for("enquiry_thanks", ref=body.get("reference", "")), 303)
+        return render_template("enquiry_problem.html", business=BUSINESS, errors=body.get("errors") or {},
+                               message=body.get("message")), status
+
+    if not same_site_request():
+        return answer(403, message="This form can only be sent from the arcooling.in website.")
+    # Spam trap: a hidden box people never see. Bots that fill it get a normal-looking answer
+    # and nothing is saved or emailed.
+    if str(data.get("_honey") or "").strip():
+        return answer(200, reference="", duplicate=False)
+    if not enquiry_rate_limit.allow(request.remote_addr or "unknown"):
+        return answer(429, message="Too many enquiries from this connection. Please wait a few minutes, or call or WhatsApp us.")
+
+    enquiry, errors = check_enquiry(data)
+    if errors:
+        return answer(400, errors=errors, message="Please check the highlighted details.")
+
+    submission_id = str(data.get("submission_id") or "")
+    if not SUBMISSION_ID_PATTERN.fullmatch(submission_id):
+        submission_id = None
+    try:
+        row, created = enquiries.save(enquiry, submission_id)
+    except sqlite3.Error:
+        logging.getLogger("ar_cooling.enquiries").exception("Enquiry could not be saved")
+        return answer(503, message=ENQUIRY_FAILED_MESSAGE)
+    if created:
+        enquiries.notify(row["reference"])   # never raises; a failure is recorded for retry
+    return answer(201 if created else 200, reference=row["reference"], duplicate=not created,
+                  enquiry_type=row["enquiry_type"])
+
+
+PRIVACY_UPDATED = "8 December 2026"   # change when the privacy policy text changes
 
 
 @app.get("/privacy/")
