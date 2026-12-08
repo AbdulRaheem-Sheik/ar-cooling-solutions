@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{#- Shown only when an enquiry was sent without JavaScript and couldn't be accepted. With
+    JavaScript the form shows these messages itself and keeps what was typed. -#}
+{% block title %}Please check your enquiry | {{ business.name }}{% endblock %}
+{% block head %}<meta name="robots" content="noindex">{% endblock %}
+
+{% block content %}
+<section class="page-hero page-hero-compact">
+  <div class="container page-hero-inner">
+    <p class="chip"><span class="status-dot"></span> Enquiry not sent</p>
+    <h1>Your enquiry wasn't sent<em>.</em></h1>
+    <p>{{ message or "Please check the details below." }}</p>
+  </div>
+</section>
+
+<section class="section container">
+  <div class="enquiry-success reveal">
+    {% if errors %}
+    <ul class="check-list check-list-compact">
+      {% for message in errors.values() %}<li>{{ icon("info") }} {{ message }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+    <p>Use your browser's Back button to return to the form (it usually keeps what you typed), or reach us directly:</p>
+    <div class="button-row">
+      <a class="button button-primary" href="{{ url_for('product_enquiry') }}">Open the enquiry form</a>
+      <a class="button button-outline" href="tel:{{ business.phone_e164 }}">{{ icon("phone") }} Call {{ business.phone_display }}</a>
+      <a class="button button-outline" href="https://wa.me/{{ business.whatsapp_number }}" target="_blank" rel="noopener noreferrer">{{ icon("chat") }} WhatsApp</a>
+    </div>
+  </div>
+</section>
+{% endblock %}

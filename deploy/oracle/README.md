@@ -110,3 +110,32 @@ sudo -u arcooling AR_DATABASE_PATH=/var/lib/ar-cooling/ar_cooling.db /opt/ar-coo
 ```
 
 This discards admin edits made on the server, so back up the database first.
+
+## Enquiries
+
+Every enquiry from the website is saved in `/var/lib/ar-cooling/enquiries.db` *before* it is
+emailed, then emailed to the team for its type. If an email fails, the enquiry is still saved:
+
+- **See all enquiries, and any whose email failed:** log in at `https://arcooling.in/admin` →
+  **Open enquiries**. Failed ones are marked in red with the error; press **Send again**, or
+  **Send all waiting emails again**, once the problem is fixed.
+- **On the server:** `sudo journalctl -u ar-cooling | grep Enquiry` shows "saved" and "notified"
+  or "FAILED" lines (references and teams only, never customer details).
+- **Retry from the command line:**
+  `sudo -u arcooling bash -c 'set -a; . /etc/ar-cooling.env; /opt/ar-cooling/.venv/bin/python /opt/ar-cooling/enquiries.py retry'`
+
+Settings in `/etc/ar-cooling.env` (then `sudo systemctl restart ar-cooling`):
+
+| Setting | Meaning |
+|---|---|
+| `AR_NOTIFY_BACKEND` | `formsubmit` (default), `smtp`, or `log` (save only, no email) |
+| `AR_ENQUIRY_INBOX_GENERAL` | Fallback inbox for every team (default `enquiry@arcooling.in`) |
+| `AR_ENQUIRY_INBOX_PARTS`, `_SERVICE`, `_COMMERCIAL` | Each team's own inbox; empty = the general one |
+| `AR_SMTP_HOST`, `_PORT`, `_USER`, `_PASSWORD`, `_FROM` | Only for `smtp` (e.g. a Zoho mailbox and app password) |
+| `AR_ENQUIRIES_DB_PATH` | Where enquiries are saved; default `enquiries.db` next to `AR_DATABASE_PATH` |
+
+With FormSubmit, the first email to a new inbox asks that inbox to click **Activate**; until
+then those enquiries show as failed in the admin (still saved) and can be sent again after.
+To back up enquiries (the file holds customers' details: keep every copy private), on the
+server run `sudo install -m 600 -o ubuntu /var/lib/ar-cooling/enquiries.db ~/enquiries-backup.db`,
+then from PowerShell `scp -i <key> ubuntu@<IP>:enquiries-backup.db .`, then delete the server copy.

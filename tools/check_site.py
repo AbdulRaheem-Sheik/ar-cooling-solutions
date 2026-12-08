@@ -14,6 +14,10 @@ admin password are never touched:
     and a form without the token are refused, the dashboard and an edit page open
   - sitemap.xml lists exactly the public pages (no admin, share or thank-you pages), each
     one opens; robots.txt has the expected text; /favicon.ico is the site icon
+  - enquiries: both forms are saved with a reference before any email, routed to the right
+    team, protected against double taps and repeats, checked on the server (bad input,
+    spam trap, other sites, flooding); a failed email keeps the enquiry for retry from the
+    admin; nothing personal reaches the log; the no-JavaScript post reaches the thank-you page
   - the static build (tools/build_static.py) succeeds, its internal link and sitemap checks
     pass, and its sitemap.xml and robots.txt match what the app serves
 With --live, the same files and every page in the live sitemap are fetched from the live
@@ -67,6 +71,9 @@ def load_app():
         "AR_ADMIN_USERNAME": "check-admin",
         "AR_ADMIN_PASSWORD": secrets.token_urlsafe(16),
         "AR_DEBUG": "0",
+        # Enquiries go to a throwaway file and are never emailed during checks.
+        "AR_ENQUIRIES_DB_PATH": str(temp / "enquiries.db"),
+        "AR_NOTIFY_BACKEND": "log",
     })
     os.environ.pop("AR_BEHIND_PROXY", None)   # HTTPS-only cookies would block the test login
     os.environ.pop("AR_STATIC_BUILD", None)
@@ -217,6 +224,181 @@ def check_admin(site):
     check(not found, f"admin pages load no Google tag ({len(tracking)} checked)", "; ".join(found))
 
 
+def check_enquiries(site):
+    """Enquiry reliability (P0): saved first, routed, never lost when an email fails."""
+    import logging
+    import sqlite3
+    import stat
+
+    import enquiries
+
+    print("Enquiries")
+    client = site.app.test_client()
+    limiter = site.enquiry_rate_limit
+    seen_log = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            seen_log.append(record.getMessage())
+
+    capture = Capture()
+    logging.getLogger("ar_cooling").addHandler(capture)
+
+    def post(body, **kwargs):
+        limiter.hits.clear()   # each scenario is a fresh visitor
+        return client.post("/enquiry/submit/", json=body, **kwargs)
+
+    def row(reference):
+        return enquiries.get(reference) or {}
+
+    pattern = site.REFERENCE_PATTERN
+    customer = {"name": "Check Customer", "phone": "+91 90000 11111", "email_address": "check@example.test"}
+
+    # Home page quick enquiry (AMC) -> commercial HVAC & AMC team
+    quick = {**customer, "form": "quick", "topic": "AMC", "message": "AMC for 6 split ACs (check)",
+             "submission_id": "check-quick-000000001", "source_page": "/"}
+    response = post(quick)
+    body = response.get_json() or {}
+    saved = row(body.get("reference", ""))
+    check(response.status_code == 201 and pattern.fullmatch(body.get("reference", "")), "quick enquiry saved with a reference",
+          f"{response.status_code} {body}")
+    check(saved.get("queue") == "commercial" and saved.get("notify_status") == "sent", "quick AMC enquiry: commercial team, notified",
+          f"{saved.get('queue')} {saved.get('notify_status')}")
+    check(saved.get("details") == quick["message"] and saved.get("source_page") == "/", "quick enquiry keeps message and page")
+
+    # Double tap / retry with the same submission: one record, same reference
+    again = post(quick).get_json() or {}
+    check(again.get("reference") == body.get("reference") and again.get("duplicate") is True, "same submission twice: one enquiry, same reference")
+    without_id = post({**quick, "submission_id": ""}).get_json() or {}
+    check(without_id.get("reference") == body.get("reference"), "identical enquiry again within minutes: recognised, not saved twice")
+
+    with site.app.test_request_context():
+        items = site.get_enquiry_items()
+    model_key = next((k for k in items if k.startswith("part:") and " TR" in k), None)
+    edited = "Rotary compressor 1 TR (Compressors)\nAC brand / model: Voltas 1T (edited by customer)\nQuantity: 2"
+    scenarios = [
+        # (label, item, category, expected team, extra fields)
+        ("compressor model", model_key, "Compressors", "parts",
+         {"details": edited, "comments": "Please confirm compatibility, price and availability."}),
+        ("repair service", "service:repair", "Repair", "service",
+         {"visit_day": "Tomorrow", "visit_time": "Morning (9am–12pm)", "area": "Kukatpally"}),
+        ("AMC service", "service:maintenance", "AMC & maintenance", "commercial", {"company": "Check Pvt Ltd"}),
+        ("commercial product (VRV)", "product:vrv-vrf-units", "VRV & VRF units", "commercial", {}),
+        ("home product (split AC)", "product:split-ac-units", "Split AC units", "service", {}),
+        ("no item, spare category", "", "Refrigerant gases", "parts", {}),
+        ("Other", "", "Other", "general", {}),
+    ]
+    for number, (label, item, category, team, extra) in enumerate(scenarios):
+        response = post({**customer, "form": "full", "item": item, "category": category, "source_page": "/enquiry/",
+                         "submission_id": f"check-full-{number:012d}", **extra})
+        reference = (response.get_json() or {}).get("reference", "")
+        saved = row(reference)
+        check(response.status_code == 201 and saved.get("queue") == team, f"{label}: saved, {team} team",
+              f"{response.status_code} {saved.get('queue')}")
+        if label == "compressor model":
+            check(saved.get("details") == edited and saved.get("enquiring_about") == model_key.split(":", 1)[1],
+                  "compressor model: prefilled text with the customer's edits kept")
+        if label == "repair service":
+            check((saved.get("visit_time") or "").startswith("Tomorrow (") and saved.get("area") == "Kukatpally",
+                  "repair: visit time and area kept")
+
+    # Invalid input: refused with field messages, nothing saved
+    before = sum(enquiries.counts().values())
+    bad = [
+        ({"form": "quick", "name": "", "phone": "123", "topic": "Nope", "message": ""}, {"name", "phone", "topic", "message"}),
+        ({"form": "full", "name": "X", "phone": "90000 11111", "email_address": "not-an-email", "category": "Made up"}, {"email_address", "category"}),
+        ({"form": "full", "name": "X", "phone": "90000 11111", "category": "Repair", "visit_day": "Pick a date", "visit_date": "2001-01-01"}, {"visit_date"}),
+        ({"form": "quick", "name": "X" * 500, "phone": "90000 11111", "topic": "Service", "message": "hi"}, {"name"}),
+    ]
+    for body, fields in bad:
+        response = post(body)
+        errors = (response.get_json() or {}).get("errors", {})
+        check(response.status_code == 400 and fields <= set(errors), f"invalid input refused ({', '.join(sorted(fields))})",
+              f"{response.status_code} {sorted(errors)}")
+    check(sum(enquiries.counts().values()) == before, "refused enquiries are not saved")
+
+    # Spam and abuse
+    trap = post({**quick, "submission_id": "check-trap-0000000001", "_honey": "http://spam.example"})
+    check(trap.status_code == 200 and sum(enquiries.counts().values()) == before, "spam trap filled: answered, not saved")
+    other_site = post({**quick, "submission_id": "check-cross-000000001"}, headers={"Origin": "https://evil.example"})
+    check(other_site.status_code == 403, "post from another website refused", str(other_site.status_code))
+    limiter.hits.clear()
+    codes = [client.post("/enquiry/submit/", json={**quick, "submission_id": f"check-flood-{n:010d}", "message": f"flood {n}"}).status_code
+             for n in range(limiter.limit + 2)]
+    check(codes[-1] == 429 and 201 in codes, "flooding from one address is slowed down", str(codes))
+
+    # Email failure after saving: the enquiry stays, marked for retry
+    os.environ["AR_NOTIFY_BACKEND"] = "fail"
+    response = post({**customer, "form": "full", "item": "service:repair", "category": "Repair",
+                     "submission_id": "check-fail-000000001", "comments": "email will fail"})
+    os.environ["AR_NOTIFY_BACKEND"] = "log"
+    failed_ref = (response.get_json() or {}).get("reference", "")
+    failed = row(failed_ref)
+    check(response.status_code == 201 and failed.get("notify_status") == "failed" and failed.get("notify_error"),
+          "email fails: customer still gets a reference, enquiry kept as failed", f"{response.status_code} {failed.get('notify_status')}")
+
+    # Saving fails (e.g. disk full): no reference, a clear message
+    original_save = enquiries.save
+    enquiries.save = lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("disk I/O error"))
+    try:
+        response = post({**quick, "submission_id": "check-dbfail-00000001", "message": "db down"})
+    finally:
+        enquiries.save = original_save
+    body = response.get_json() or {}
+    check(response.status_code == 503 and not body.get("reference") and "call" in body.get("message", "").lower(),
+          "save fails: no false confirmation, message points to call/WhatsApp", f"{response.status_code} {body}")
+
+    # Team inboxes: own inbox when set, else the general one
+    os.environ["AR_ENQUIRY_INBOX_PARTS"] = "parts-check@example.test"
+    try:
+        response = post({**customer, "form": "full", "category": "Capacitors", "submission_id": "check-inbox-00000001"})
+        parts_to = row((response.get_json() or {}).get("reference", "")).get("notify_to")
+        response = post({**customer, "form": "full", "category": "Repair", "submission_id": "check-inbox-00000002"})
+        service_to = row((response.get_json() or {}).get("reference", "")).get("notify_to")
+    finally:
+        os.environ.pop("AR_ENQUIRY_INBOX_PARTS", None)
+    check(parts_to == "parts-check@example.test" and service_to == enquiries.DEFAULT_INBOX,
+          "parts go to the parts inbox; teams without one use the general inbox", f"{parts_to} / {service_to}")
+
+    # Admin: failures visible and retryable
+    username, password = os.environ["AR_ADMIN_USERNAME"], os.environ["AR_ADMIN_PASSWORD"]
+    admin = site.app.test_client()
+    admin.post("/admin/login", data={"csrf_token": csrf_token(admin.get("/admin/login").get_data(as_text=True)),
+                                     "username": username, "password": password})
+    dashboard = admin.get("/admin").get_data(as_text=True)
+    check("not emailed to the team yet" in dashboard, "admin dashboard flags enquiries whose email failed")
+    page = admin.get("/admin/enquiries?status=failed").get_data(as_text=True)
+    check(failed_ref in page and "Email failed" in page and "Check Customer" in page, "admin enquiries page lists the failed lead with details")
+    check(not tracking_found(page), "admin enquiries page loads no Google tag")
+    check(client.get("/admin/enquiries").status_code == 302, "admin enquiries page locked when logged out")
+    admin.post(f"/admin/enquiries/{failed_ref}/retry", data={"csrf_token": csrf_token(page)})
+    check(row(failed_ref).get("notify_status") == "sent" and row(failed_ref).get("notify_attempts") == 2,
+          "Send again delivers the failed email", str(row(failed_ref).get("notify_status")))
+    check(admin.post(f"/admin/enquiries/{failed_ref}/retry").status_code == 400, "retry without the security token refused")
+
+    # Without JavaScript: the browser posts the form and lands on the thank-you page
+    limiter.hits.clear()
+    response = client.post("/enquiry/submit/", data={**customer, "form": "quick", "topic": "Service", "message": "no-js check"})
+    check(response.status_code == 303 and "/enquiry/thank-you/?ref=AR-" in response.location, "no-JavaScript post: saved, thank-you page",
+          f"{response.status_code} {response.location}")
+    thanks = client.get(response.location).get_data(as_text=True)
+    reference = response.location.rsplit("=", 1)[-1]
+    check(f"<code>{reference}</code>" in thanks, "thank-you page shows the reference")
+    check("<code></code>" in client.get("/enquiry/thank-you/?ref=<script>").get_data(as_text=True),
+          "thank-you page ignores anything but a real reference")
+    response = client.post("/enquiry/submit/", data={"form": "quick", "name": "", "phone": "1"})
+    check(response.status_code == 400 and "Call" in response.get_data(as_text=True), "no-JavaScript problem page offers call/WhatsApp")
+
+    # Privacy: nothing personal in the log; the file is private
+    logging.getLogger("ar_cooling").removeHandler(capture)
+    personal = ("Check Customer", "90000 11111", "check@example.test", "AMC for 6 split ACs", "Kukatpally", "Voltas")
+    leaked = [word for word in personal if any(word in line for line in seen_log)]
+    check(seen_log and not leaked, "log lines name references and teams only, no customer details", ", ".join(leaked))
+    if os.name != "nt":
+        mode = stat.S_IMODE(enquiries.db_path().stat().st_mode)
+        check(mode == 0o600, "enquiries file readable by the website only (600)", oct(mode))
+
+
 def check_static_build(site):
     print("Static build (GitHub Pages)")
     result = subprocess.run([sys.executable, str(ROOT / "tools" / "build_static.py")],
@@ -324,6 +506,7 @@ def main():
         check_pages(site, build_static)
         check_seo_files(site, build_static)
     check_admin(site)
+    check_enquiries(site)
     if not args.skip_build:
         check_static_build(site)
     if args.live:

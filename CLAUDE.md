@@ -12,8 +12,11 @@ words, and ask before anything that changes the live site.
   server the admin edits the database; `data/` in git is the starting copy.
 - **Social posts** stay in `data/social/posts.json` (pictures by `tools/make_social_posts.py`);
   each has a share page at `/go/<id>/` (`render_share_page` in `app.py`).
-- **Enquiries** go from the visitor's browser to FormSubmit, which emails them; the server
-  stores nothing about visitors.
+- **Enquiries** post to `/enquiry/submit/` (`enquiry_submit` in `app.py`): checked, saved in
+  their own SQLite file (`enquiries.py`, `AR_ENQUIRIES_DB_PATH`, customer data, never in git or
+  logs), then emailed to the team for their type (`AR_ENQUIRY_INBOX_*`, via FormSubmit or SMTP,
+  `AR_NOTIFY_BACKEND`). Failed emails show at `/admin/enquiries` for retry. Nothing else about
+  visitors is stored.
 - **Admin** at `/admin` (login from env vars `AR_ADMIN_USERNAME` / `AR_ADMIN_PASSWORD`).
 
 ## Where it runs

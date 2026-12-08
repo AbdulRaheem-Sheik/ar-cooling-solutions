@@ -42,6 +42,19 @@
       </div>
     </div>
 
+    {% set waiting = enquiry_counts.get('failed', 0) + enquiry_counts.get('pending', 0) %}
+    <section class="admin-panel" style="margin-bottom: 24px; {% if waiting %}border-color: #e9a7a7;{% endif %}">
+      <div class="admin-item" style="background: transparent; border: 0; padding: 0;">
+        <div>
+          <strong>Enquiries</strong>
+          <span>{{ enquiry_counts.values()|sum }} saved{% if waiting %} · <b style="color:#a11d1d">{{ waiting }} not emailed to the team yet</b>{% endif %}</span>
+        </div>
+        <div class="admin-actions">
+          <a class="edit" href="{{ url_for('admin_enquiries', status='failed' if waiting else None) }}">Open enquiries</a>
+        </div>
+      </div>
+    </section>
+
     <div class="admin-grid">
       <section class="admin-panel">
         <h2>Products</h2>
