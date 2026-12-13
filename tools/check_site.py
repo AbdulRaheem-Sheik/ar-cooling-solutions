@@ -18,6 +18,11 @@ admin password are never touched:
     team, protected against double taps and repeats, checked on the server (bad input,
     spam trap, other sites, flooding); a failed email keeps the enquiry for retry from the
     admin; nothing personal reaches the log; the no-JavaScript post reaches the thank-you page
+  - HVAC calculators: every calculator page opens and its example calculates in each mode
+    through /api/hvac/calculate/<slug>; results match independent reference values (ASHRAE
+    psychrometric chart, ASHRAE duct friction chart, Crane pipe data, unit definitions); bad
+    input is refused field by field; the same inputs give the same calculation ID; hvac.js
+    holds no conversion factors; the About us menu lists the calculators
   - the static build (tools/build_static.py) succeeds, its internal link and sitemap checks
     pass, and its sitemap.xml and robots.txt match what the app serves
 With --live, the same files and every page in the live sitemap are fetched from the live
@@ -399,6 +404,80 @@ def check_enquiries(site):
         check(mode == 0o600, "enquiries file readable by the website only (600)", oct(mode))
 
 
+def check_hvac(site):
+    print("HVAC calculators")
+    client = site.app.test_client()
+
+    def calc(slug, inputs, mode="quick"):
+        response = client.post(f"/api/hvac/calculate/{slug}", json={**{k: str(v) for k, v in inputs.items()}, "_mode": mode})
+        body = response.get_json() or {}
+        return response.status_code, body
+
+    def value(body, key):
+        for output in (body.get("result") or {}).get("outputs", []):
+            if output["key"] == key:
+                return output["raw"]["value"]
+        return None
+
+    def near(actual, expected, tolerance):
+        return actual is not None and not isinstance(actual, str) and abs(actual - expected) <= tolerance
+
+    broken = []
+    for c in site.hvac.CALCULATORS:
+        if client.get(f"/hvac-calculators/{c.slug}/").status_code != 200:
+            broken.append(f"{c.slug} page")
+        for mode in c.modes:
+            status, body = calc(c.slug, c.example, mode)
+            if status != 200 or not body.get("ok") or not body.get("html") or not body["result"]["outputs"]:
+                broken.append(f"{c.slug} ({mode})")
+    check(not broken, f"all {len(site.hvac.CALCULATORS)} calculator pages open and their examples calculate", ", ".join(broken))
+    check(client.get("/hvac-calculators/").status_code == 200, "calculator list page opens")
+    check(client.get("/hvac-calculators/no-such-calculator/").status_code == 404, "unknown calculator gives 404")
+
+    # Independent reference values (expected numbers are not taken from the code).
+    _, body = calc("ac-tonnage", {"load_input": "total", "load": 12000, "load__unit": "BTU_h"})
+    check(near(value(body, "tr"), 3516.85, 0.05), "12,000 BTU/h = 1 TR = 3.517 kW")
+    _, body = calc("unit-converter", {"quantity": "airflow", "value_airflow": 1000, "value_airflow__unit": "CFM"})
+    check(near(value(body, "si"), 0.471947, 1e-5), "1,000 CFM = 0.4719 m³/s")
+    _, body = calc("cfm", {"method": "sensible", "sensible": 12000, "sensible__unit": "BTU_h", "dt": 20, "dt__unit": "F"})
+    check(near(value(body, "flow") / 0.00047194745, 555.6, 5.6), "CFM = BTU/h ÷ (1.08 × ΔT°F): 12,000 at 20 °F ≈ 556 CFM (±1 %)")
+    _, body = calc("chilled-water-flow", {"load": 100, "load__unit": "TR", "dt": 10, "dt__unit": "F"})
+    check(near(value(body, "flow") / 6.30901964e-5, 240, 2.4), "GPM = BTU/h ÷ (500 × ΔT°F): 100 TR at 10 °F ≈ 240 GPM (±1 %)")
+    _, body = calc("psychrometric", {"in_db": 25, "in_by": "rh", "in_rh": 50, "process": "no", "pressure_by": "altitude", "altitude": 0})
+    check(near(value(body, "w"), 9.88, 0.05) and near(value(body, "h"), 50.3, 0.3) and near(value(body, "wb"), 17.9, 0.15),
+          "psychrometrics 25 °C / 50 % RH: W 9.88 g/kg, h 50.3 kJ/kg, wet bulb 17.9 °C (ASHRAE chart)")
+    _, body = calc("duct-size", {"airflow": 1000, "airflow__unit": "CFM", "method": "friction", "friction": 0.1,
+                                 "friction__unit": "inWC_100ft", "shape": "round", "size_step": 5})
+    check(near(value(body, "round_exact"), 345, 10), "duct 1,000 CFM at 0.1 in WC/100 ft ≈ 13.6 in round (ASHRAE friction chart)")
+    _, body = calc("pipe-friction", {"flow": 100, "flow__unit": "GPM", "pipe": '2"', "material": "steel_pipe", "length": 100})
+    check(near(value(body, "velocity"), 2.914, 0.02), "2 in Sch 40 pipe at 100 GPM: 9.56 ft/s (Crane TP-410)")
+    _, body = calc("fresh-air", {"people": 20, "area": 150, "rp": 2.5, "ra": 0.3, "ez": 1})
+    check(near(value(body, "voz"), 0.095, 1e-6), "ASHRAE 62.1: 20 people × 2.5 + 150 m² × 0.3 = 95 L/s")
+    _, body = calc("pump", {"flow": 36, "flow__unit": "m3_h", "head_by": "head", "head": 20, "pump_eff": 90, "motor_eff": 90})
+    check(near(value(body, "hydraulic"), 1960.7, 1), "pump hydraulic power ρgQH: 10 L/s at 20 m = 1.96 kW")
+    _, body = calc("room-heat-load", site.hvac.BY_SLUG["room-heat-load"].example)
+    total, sensible, latent = value(body, "total"), value(body, "sensible"), value(body, "latent")
+    check(total and near(sensible + latent, total, 0.01), "room heat load: sensible + latent = total")
+
+    _, first = calc("ac-tonnage", {"load_input": "total", "load": 5})
+    _, second = calc("ac-tonnage", {"load_input": "total", "load": 5})
+    check(first["result"]["calculation_id"] == second["result"]["calculation_id"], "same inputs give the same calculation ID")
+    status, body = calc("ac-tonnage", {"load_input": "total", "load": "-5"})
+    check(status == 400 and "load" in (body.get("errors") or {}), "a negative load is refused for that field")
+    status, body = calc("ac-tonnage", {"load_input": "total", "load": "abc"})
+    check(status == 400 and "load" in (body.get("errors") or {}), "text in a number field is refused")
+    response = client.post("/api/hvac/calculate/ac-tonnage", data="not json")
+    check(response.status_code == 400, "a request that isn't JSON is refused")
+
+    page = client.get("/hvac-calculators/ac-tonnage/?_calc=1&load_input=total&load=5&load__unit=kW").data.decode()
+    check("calc-result" in page and "Required capacity" in page, "a shared result link calculates without JavaScript")
+    script = (ROOT / "static" / "js" / "hvac.js").read_text(encoding="utf-8")
+    check(not any(factor in script for factor in ("3516", "0.293", "0.4719", "1.08", "9.806")),
+          "hvac.js has no formulas or conversion factors (all maths on the server)")
+    home = client.get("/").data.decode()
+    check("nav-menu-about" in home and 'href="/hvac-calculators/"' in home, "About us menu links to the HVAC calculators")
+
+
 def check_static_build(site):
     print("Static build (GitHub Pages)")
     result = subprocess.run([sys.executable, str(ROOT / "tools" / "build_static.py")],
@@ -507,6 +586,7 @@ def main():
         check_seo_files(site, build_static)
     check_admin(site)
     check_enquiries(site)
+    check_hvac(site)
     if not args.skip_build:
         check_static_build(site)
     if args.live:

@@ -24,6 +24,7 @@ load_dotenv(BASE_DIR / ".env")
 # SQLite database (store.py), first filled from the JSON files in data/.
 import store  # noqa: E402  (after load_dotenv, so AR_DATABASE_PATH from .env applies)
 import enquiries  # noqa: E402  (saved customer enquiries and their team notifications)
+import hvac  # noqa: E402  (HVAC calculators: every formula runs on the server, see hvac/core.py)
 
 # Log lines (e.g. "Enquiry AR-... saved") go to the server's journal. They never contain
 # customers' details: see enquiries.py.
@@ -467,6 +468,13 @@ def get_nav_menus():
             ("Categories", "/parts/", [(c["name"], f"/parts/#{c['slug']}") for c in get_spare_categories()]),
             ("Compressor models", "/parts/compressors/",
              [(b["brand"], f"/parts/compressors/#{b['slug']}") for b in get_compressor_brands()]),
+        ],
+        "about": [
+            ("Company", "/about/", [("About us", "/about/"), ("Our clients", "/clients/")]),
+            ("Tools", "/hvac-calculators/",
+             [("HVAC calculators", "/hvac-calculators/")]
+             + [(c.name.replace(" Calculator", ""), f"/hvac-calculators/{c.slug}/")
+                for c in (hvac.BY_SLUG[slug] for slug in ("room-heat-load", "ac-tonnage", "unit-converter"))]),
         ],
     }
 
@@ -1229,7 +1237,9 @@ def public_page_paths():
     build, the site check and the sitemap at once.
     Uses url_for, so call it inside a request (a live request already is one)."""
     paths = [url_for(endpoint) for endpoint in
-             ("home", "products", "services", "spare_parts", "clients", "about", "product_enquiry", "enquiry_thanks", "privacy")]
+             ("home", "products", "services", "spare_parts", "clients", "about", "product_enquiry", "enquiry_thanks", "privacy",
+              "hvac_calculators")]
+    paths += [url_for("hvac_calculator", slug=c.slug) for c in hvac.CALCULATORS]
     paths += [url_for("product_detail", slug=p["slug"]) for p in get_product_types()]
     paths += [url_for("service_detail", slug=s["slug"]) for s in get_services()]
     paths.append(url_for("compressors"))
@@ -1280,6 +1290,94 @@ def favicon():
     # Some browsers and tools ask for /favicon.ico without reading the page's <link> tags.
     # The type is fixed so it does not depend on the server's own list of file types.
     return send_from_directory(STATIC_DIR, "favicon.ico", mimetype="image/vnd.microsoft.icon", max_age=86400)
+
+
+# ---- HVAC calculators ----------------------------------------------------------------------
+# All the maths is in hvac/. A calculator page is a form; it is calculated on the server two
+# ways that give the same answer: the page itself with the inputs in the address (works
+# without JavaScript and makes results shareable), and /api/hvac/calculate/<slug>, which
+# static/js/hvac.js calls so the result appears without reloading. Both use the same
+# results template, so nothing about a result is written twice.
+
+HVAC_MODES = ("quick", "engineering")
+calculator_rate_limit = RateLimiter(limit=120, window=60)
+
+
+def hvac_catalogue():
+    """Our AC types with a capacity range in TR (e.g. "1.5 – 4 TR", "10 – 500+ TR"), for the
+    tonnage calculator's "AC types in our range" table."""
+    items = []
+    for product in get_product_types():
+        capacity = str(product.get("capacity") or "").strip()
+        match = re.fullmatch(r"([\d.]+)\s*[–-]\s*([\d.]+)(\+?)\s*TR", capacity)
+        if match:
+            items.append({"name": product["name"], "capacity": capacity, "url": f"/products/{product['slug']}/",
+                          "min": float(match[1]), "max": float("inf") if match[3] else float(match[2])})
+    return items
+
+
+def get_calculator(slug):
+    calc = hvac.BY_SLUG.get(slug)
+    if not calc:
+        abort(404)
+    return calc
+
+
+def calculate(calc, raw):
+    """Run a calculator; returns (result, errors, mode, system)."""
+    hvac.reference.set_catalogue(hvac_catalogue())
+    mode = raw.get("_mode") if raw.get("_mode") in calc.modes else calc.modes[0]
+    system = "imperial" if raw.get("_system") == "imperial" else "si"
+    result, errors = hvac.run(calc, raw, mode, system)
+    return result, errors, mode, system
+
+
+def hvac_field_data(calc):
+    """What hvac.js needs to show and hide fields, and the Imperial unit of each kind. No
+    formulas or conversion factors: every number is worked out on the server."""
+    return {"fields": {f.name: {"modes": list(f.modes), "show_if": list(f.show_if) if f.show_if else None}
+                       for f in calc.fields},
+            "imperial": hvac.core.IMPERIAL_FIRST}
+
+
+@app.get("/hvac-calculators/")
+def hvac_calculators():
+    return render_template("hvac_index.html", business=BUSINESS, groups=hvac.grouped(), total=len(hvac.CALCULATORS))
+
+
+@app.get("/hvac-calculators/<slug>/")
+def hvac_calculator(slug):
+    calc = get_calculator(slug)
+    raw = request.args.to_dict()
+    result, errors, mode, system = (None, {}, raw.get("_mode", calc.modes[0]), raw.get("_system", "si"))
+    if raw.get("_calc"):
+        result, errors, mode, system = calculate(calc, raw)
+    elif raw.get("_example"):
+        raw = {k: str(v) for k, v in calc.example.items()}
+    related = [c for c in hvac.CALCULATORS if c.category == calc.category and c is not calc]
+    mode = mode if mode in calc.modes else calc.modes[0]
+    return render_template("hvac_calculator.html", business=BUSINESS, calc=calc, raw=raw, result=result, errors=errors,
+                           mode=mode, system=system, related=related, units=hvac.UNITS,
+                           active=hvac.active_fields(calc, raw, mode), field_data=hvac_field_data(calc))
+
+
+@app.post("/api/hvac/calculate/<slug>")
+@csrf.exempt   # a calculation reads inputs and saves nothing; protected by the rate limit
+def hvac_api(slug):
+    calc = hvac.BY_SLUG.get(slug)
+    if not calc:
+        return {"ok": False, "message": "Unknown calculator."}, 404
+    if not calculator_rate_limit.allow(request.remote_addr or "unknown"):
+        return {"ok": False, "message": "Too many calculations from this connection. Please wait a minute."}, 429
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or len(data) > 200:
+        return {"ok": False, "message": "Please send the inputs as JSON."}, 400
+    raw = {str(k)[:60]: ("" if v is None else str(v)[:200]) for k, v in data.items()}
+    result, errors, mode, system = calculate(calc, raw)
+    if errors:
+        return {"ok": False, "errors": errors, "message": "Please check the highlighted inputs."}, 400
+    html_block = render_template("_hvac_result.html", calc=calc, result=result, business=BUSINESS)
+    return {"ok": True, "result": result, "html": html_block}
 
 
 @app.errorhandler(404)

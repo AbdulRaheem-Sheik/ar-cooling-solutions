@@ -77,7 +77,11 @@
               </ul>
             </div>
             {% endfor %}
+            {% if key == "about" %}
+            <a class="nav-menu-all" href="/hvac-calculators/">All HVAC calculators {{ icon("arrow-right") }}</a>
+            {% else %}
             <a class="nav-menu-all" href="{{ href }}">View all {{ label|lower }} {{ icon("arrow-right") }}</a>
+            {% endif %}
           </div>
         </div>
         {% else %}
