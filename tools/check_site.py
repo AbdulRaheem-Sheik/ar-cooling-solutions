@@ -459,6 +459,10 @@ def check_hvac(site):
     total, sensible, latent = value(body, "total"), value(body, "sensible"), value(body, "latent")
     check(total and near(sensible + latent, total, 0.01), "room heat load: sensible + latent = total")
 
+    _, body = calc("vrf-system", site.hvac.BY_SLUG["vrf-system"].example)
+    check(near(value(body, "ratio"), 44.4 / 45 * 100, 0.01) and near(value(body, "extra"), 7.69, 1e-6)
+          and near(value(body, "concentration"), 19.49 / 32.4, 1e-4),
+          "VRF: ratio 44.4 ÷ 45 kW, charge 60×54 + 25×110 + 10×170 g, 19.49 kg ÷ 32.4 m³")
     _, first = calc("ac-tonnage", {"load_input": "total", "load": 5})
     _, second = calc("ac-tonnage", {"load_input": "total", "load": 5})
     check(first["result"]["calculation_id"] == second["result"]["calculation_id"], "same inputs give the same calculation ID")
