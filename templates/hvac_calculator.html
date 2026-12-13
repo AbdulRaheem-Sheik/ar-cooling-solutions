@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% set active = "about" %}
+
+{% block title %}{{ calc.name }} | {{ business.name }}{% endblock %}
+{% block meta_description %}{{ calc.summary }} Free online tool from {{ business.name }}, {{ business.city }}, with formulas and step-by-step working.{% endblock %}
+
+{% block head %}
+  <script src="{{ url_for('static', filename='js/hvac.js') }}" defer></script>
+{% endblock %}
+
+{% macro field_value(f) -%}
+  {%- if f.name in raw %}{{ raw[f.name] }}{% elif f.default is not none %}{{ f.default }}{% endif -%}
+{%- endmacro %}
+
+{% block content %}
+<section class="page-hero page-hero-compact calc-hero">
+  <div class="container page-hero-inner">
+    <p class="chip"><a href="{{ url_for('hvac_calculators') }}">HVAC calculators</a> <span aria-hidden="true">/</span> {{ calc.category }}</p>
+    <h1>{{ calc.name }}</h1>
+    <p>{{ calc.purpose }}</p>
+  </div>
+</section>
+
+<section class="section container calc-layout">
+  <form class="calc-form panel" method="get" action="{{ url_for('hvac_calculator', slug=calc.slug) }}" novalidate
+        data-calc-form data-api="{{ url_for('hvac_api', slug=calc.slug) }}">
+    <script type="application/json" data-calc-fields>{{ field_data|tojson }}</script>
+    <input type="hidden" name="_calc" value="1">
+
+    <div class="calc-toggles">
+      {% if calc.modes|length > 1 %}
+      <fieldset class="calc-switch">
+        <legend>Mode</legend>
+        {% for m, label in (("quick", "Quick estimate"), ("engineering", "Engineering")) %}
+        <label><input type="radio" name="_mode" value="{{ m }}"{% if mode == m %} checked{% endif %}> {{ label }}</label>
+        {% endfor %}
+      </fieldset>
+      {% endif %}
+      <fieldset class="calc-switch">
+        <legend>Units</legend>
+        {% for s, label in (("si", "SI (metric)"), ("imperial", "Imperial")) %}
+        <label><input type="radio" name="_system" value="{{ s }}"{% if system == s %} checked{% endif %}> {{ label }}</label>
+        {% endfor %}
+      </fieldset>
+    </div>
+    {% if calc.modes|length > 1 %}<p class="form-hint">Engineering mode shows more inputs (air conditions, solar gains, fluid properties) for a closer result.</p>{% endif %}
+
+    {% if errors %}
+    <div class="form-errors" role="alert" data-calc-errors>
+      <p>Please check the highlighted inputs.</p>
+      {% if errors._form %}<ul><li>{{ errors._form }}</li></ul>{% endif %}
+    </div>
+    {% else %}
+    <div class="form-errors" role="alert" data-calc-errors hidden></div>
+    {% endif %}
+
+    {% set ns = namespace(sections=[]) %}
+    {% for f in calc.fields %}{% if f.section not in ns.sections %}{% set ns.sections = ns.sections + [f.section] %}{% endif %}{% endfor %}
+
+    {% for section in ns.sections %}
+    {% set section_fields = calc.fields|selectattr("section", "equalto", section)|list %}
+    <fieldset class="calc-section" data-calc-section{% if not (section_fields|map(attribute="name")|select("in", active)|list) %} hidden{% endif %}>
+      <legend>{{ section }}</legend>
+      <div class="form-grid">
+        {% for f in section_fields %}
+        {% set fid = "f-" ~ f.name %}
+        <div class="form-field" data-field="{{ f.name }}"{% if f.name not in active %} hidden{% endif %}>
+          <label for="{{ fid }}">{{ f.label }}{% if not f.required and f.type != "select" %} <span class="optional-label">Optional</span>{% endif %}</label>
+          {% if f.type == "select" %}
+          <select id="{{ fid }}" name="{{ f.name }}">
+            {% set current = raw.get(f.name, f.default)|string %}
+            {% for value, label in f.options %}<option value="{{ value }}"{% if current == value|string %} selected{% endif %}>{{ label }}</option>{% endfor %}
+          </select>
+          {% elif f.type == "text" %}
+          <input id="{{ fid }}" name="{{ f.name }}" type="text" maxlength="60" value="{{ field_value(f) }}">
+          {% else %}
+          <div class="calc-input{% if f.kind and units[f.kind]|length > 1 %} has-unit{% endif %}">
+            <input id="{{ fid }}" name="{{ f.name }}" type="text" inputmode="decimal" autocomplete="off" value="{{ field_value(f) }}"
+                   {% if errors[f.name] %}aria-invalid="true" aria-describedby="{{ fid }}-error"{% elif f.help %}aria-describedby="{{ fid }}-help"{% endif %}>
+            {% if f.kind and units[f.kind]|length > 1 %}
+            {% set chosen = raw.get(f.name ~ "__unit", f.unit) %}
+            <select name="{{ f.name }}__unit" aria-label="{{ f.label }} unit" data-unit-kind="{{ f.kind }}">
+              {% for key, (label, _) in units[f.kind].items() %}<option value="{{ key }}"{% if chosen == key %} selected{% endif %}>{{ label }}</option>{% endfor %}
+            </select>
+            {% elif f.kind %}<span class="calc-unit">{{ units[f.kind][f.unit][0] }}</span>
+            {% elif f.unit %}<span class="calc-unit">{{ f.unit }}</span>{% endif %}
+          </div>
+          {% endif %}
+          {% if f.help %}<p class="form-hint" id="{{ fid }}-help">{{ f.help }}</p>{% endif %}
+          <p class="field-error" id="{{ fid }}-error" data-error-for="{{ f.name }}"{% if not errors[f.name] %} hidden{% endif %}>{{ errors[f.name] }}</p>
+        </div>
+        {% endfor %}
+      </div>
+    </fieldset>
+    {% endfor %}
+
+    <div class="form-submit-row calc-submit">
+      <div class="button-row">
+        <button class="button button-primary" type="submit">Calculate {{ icon("arrow-right") }}</button>
+        <a class="button button-outline button-sm" href="?_example=1">Load an example</a>
+        <a class="button button-outline button-sm" href="{{ url_for('hvac_calculator', slug=calc.slug) }}">Clear</a>
+      </div>
+    </div>
+  </form>
+
+  <div class="calc-results" id="results" aria-live="polite" data-calc-results>
+    {% if result %}
+      {% include "_hvac_result.html" %}
+    {% else %}
+    <div class="calc-placeholder panel">
+      <p class="eyebrow">Results</p>
+      <h2>Enter your inputs and press Calculate.</h2>
+      <p>You'll get the result in SI and Imperial units, the formulas, each step with its numbers, the assumptions and the references. Not sure what to enter? <a href="?_example=1">Load an example</a>.</p>
+    </div>
+    {% endif %}
+  </div>
+</section>
+
+{% if related %}
+<section class="section container calc-related">
+  <h2>Related calculators</h2>
+  <div class="calc-grid">
+    {% for c in related %}
+    <a class="calc-card" href="{{ url_for('hvac_calculator', slug=c.slug) }}"><h3>{{ c.name }}</h3><p>{{ c.summary }}</p></a>
+    {% endfor %}
+    <a class="calc-card calc-card-all" href="{{ url_for('hvac_calculators') }}"><h3>All HVAC calculators</h3><p>See every calculator. {{ icon("arrow-right") }}</p></a>
+  </div>
+</section>
+{% endif %}
+{% endblock %}

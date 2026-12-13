@@ -1,0 +1,76 @@
+{#- One calculation result. Used by the calculator page (no JavaScript, or a shared link) and by
+    /api/hvac/calculate/<slug> for hvac.js, so a result always looks the same. -#}
+{% from "_icons.html" import icon %}
+<div class="calc-result" data-calc-result>
+  <div class="calc-result-head">
+    <span class="calc-label calc-label-{{ result.label|lower|replace(' ', '-') }}">{{ result.label }}</span>
+    <span class="calc-id" title="Same inputs always give the same ID">ID {{ result.calculation_id }}</span>
+  </div>
+
+  <div class="calc-outputs">
+    {% for o in result.outputs %}
+    <div class="calc-output{% if o.highlight %} is-key{% endif %}">
+      <span class="calc-output-label">{{ o.label }}</span>
+      <strong>{{ o.display[0] }}</strong>
+      {% if o.display|length > 1 %}<span class="calc-output-alt">{{ o.display[1:]|join(" · ") }}</span>{% endif %}
+      {% if o.note %}<span class="calc-output-note">{{ o.note }}</span>{% endif %}
+    </div>
+    {% endfor %}
+  </div>
+
+  {% if result.warnings %}
+  <div class="calc-warnings" role="note">
+    <p>{{ icon("info") }} Please note</p>
+    <ul>{% for w in result.warnings %}<li>{{ w }}</li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+
+  {% for t in result.tables %}
+  <div class="calc-table">
+    <h3>{{ t.title }}</h3>
+    <div class="calc-table-scroll">
+      <table>
+        <thead><tr>{% for c in t.columns %}<th scope="col">{{ c }}</th>{% endfor %}</tr></thead>
+        <tbody>
+          {% for row in t.rows %}
+          <tr>{% for cell in row %}<td>{% if cell is mapping %}<a href="{{ cell.href }}">{{ cell.text }}</a>{% else %}{{ cell }}{% endif %}</td>{% endfor %}</tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  {% endfor %}
+
+  <details class="calc-details" open>
+    <summary>How it was calculated</summary>
+    {% if result.method %}<p class="calc-method">{{ result.method }}</p>{% endif %}
+    {% if result.formulas %}
+    <h3>Formulas</h3>
+    <ul class="calc-formulas">{% for f in result.formulas %}<li><code>{{ f }}</code></li>{% endfor %}</ul>
+    {% endif %}
+    {% if result.steps %}
+    <h3>Step by step</h3>
+    <ol class="calc-steps">{% for s in result.steps %}<li>{{ s }}</li>{% endfor %}</ol>
+    {% endif %}
+  </details>
+
+  <details class="calc-details">
+    <summary>Assumptions and references</summary>
+    {% if result.assumptions %}
+    <h3>Assumptions</h3>
+    <ul>{% for a in result.assumptions %}<li>{{ a }}</li>{% endfor %}</ul>
+    {% endif %}
+    {% if result.references %}
+    <h3>References</h3>
+    <ul>{% for r in result.references %}<li>{{ r }}</li>{% endfor %}</ul>
+    {% endif %}
+    <p class="calc-meta">{{ result.calculator }} · method v{{ result.method_version }} · {{ result.mode|capitalize }} mode · calculated {{ result.calculated_at|replace("T", " ")|replace("+00:00", " UTC") }}</p>
+  </details>
+
+  <div class="calc-actions" data-calc-actions>
+    <button class="button button-outline button-sm" type="button" data-calc-print hidden>Print / save as PDF</button>
+    <button class="button button-outline button-sm" type="button" data-calc-share hidden>Copy link to this result</button>
+    <a class="button button-primary button-sm" href="{{ url_for('product_enquiry') }}">Ask our engineers {{ icon("arrow-right") }}</a>
+  </div>
+  <p class="calc-disclaimer">{{ result.label }}: a calculation from the inputs above, for planning. Final design and equipment selection should be checked by a qualified engineer using the manufacturer's data.</p>
+</div>

@@ -17,6 +17,10 @@ words, and ask before anything that changes the live site.
   logs), then emailed to the team for their type (`AR_ENQUIRY_INBOX_*`, via FormSubmit or SMTP,
   `AR_NOTIFY_BACKEND`). Failed emails show at `/admin/enquiries` for retry. Nothing else about
   visitors is stored.
+- **HVAC calculators** at `/hvac-calculators/` (in the About us menu): all formulas in `hvac/`
+  (engine `hvac/core.py`, sourced defaults `hvac/reference.py`). Pages and
+  `POST /api/hvac/calculate/<slug>` share one result template; `static/js/hvac.js` holds no
+  maths. Never add a default value without a named source; site-specific data is an input.
 - **Admin** at `/admin` (login from env vars `AR_ADMIN_USERNAME` / `AR_ADMIN_PASSWORD`).
 
 ## Where it runs

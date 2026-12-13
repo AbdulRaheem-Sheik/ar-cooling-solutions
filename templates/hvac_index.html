@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% set active = "about" %}
+{% set category_icons = {"Cooling and capacity": "snow", "Airflow and ventilation": "fan", "Duct and air distribution": "building",
+  "Chilled water": "coil", "Electrical and energy": "bolt", "Installation": "wrench", "Unit conversion": "gauge"} %}
+
+{% block title %}HVAC Calculators: Heat Load, AC Tonnage, CFM, Duct & Pipe Size | {{ business.name }}{% endblock %}
+{% block meta_description %}Free HVAC calculators from {{ business.name }}, {{ business.city }}: room heat load, AC tonnage, CFM, fresh air, psychrometrics, duct and pipe sizing, pumps, cooling towers, running cost and unit conversion.{% endblock %}
+
+{% block head %}
+  <script src="{{ url_for('static', filename='js/hvac.js') }}" defer></script>
+{% endblock %}
+
+{% block content %}
+<section class="page-hero page-hero-compact">
+  <div class="container page-hero-inner">
+    <p class="chip"><span class="status-dot"></span> {{ total }} free engineering tools</p>
+    <h1>HVAC <em>calculators.</em></h1>
+    <p>Size an AC, check airflow, ducts and pipes, or compare running costs. Every result shows the formulas, each step with its numbers, the assumptions and the references, so you can check it.</p>
+  </div>
+</section>
+
+<section class="section container calc-index" data-calc-index>
+  <div class="calc-search">
+    <label class="visually-hidden" for="calc-search">Search calculators</label>
+    <input id="calc-search" type="search" placeholder="Search: tonnage, CFM, duct, pipe, pump…" autocomplete="off" data-calc-search hidden>
+    <nav class="jump-links" aria-label="Calculator categories">
+      {% for category, calcs in groups if calcs %}<a href="#{{ category|lower|replace(' ', '-') }}">{{ category }}</a>{% endfor %}
+    </nav>
+  </div>
+
+  {% for category, calcs in groups if calcs %}
+  <div class="calc-group" id="{{ category|lower|replace(' ', '-') }}" data-calc-group>
+    <h2>{{ icon(category_icons.get(category, "gauge")) }} {{ category }}</h2>
+    <div class="calc-grid">
+      {% for c in calcs %}
+      <a class="calc-card" href="{{ url_for('hvac_calculator', slug=c.slug) }}" data-calc-card data-keywords="{{ (c.name ~ ' ' ~ c.summary ~ ' ' ~ c.keywords)|lower }}">
+        <h3>{{ c.name }}</h3>
+        <p>{{ c.summary }}</p>
+        <span class="calc-card-foot"><span class="calc-label calc-label-{{ c.label|lower|replace(' ', '-') }}">{{ c.label }}</span> {{ icon("arrow-right") }}</span>
+      </a>
+      {% endfor %}
+    </div>
+  </div>
+  {% endfor %}
+  <p class="calc-empty" data-calc-empty hidden>No calculator matches that search.</p>
+
+  <div class="calc-note panel panel-accent">
+    <p class="eyebrow">How these work</p>
+    <h2>Real formulas, open working.</h2>
+    <p>Calculations follow published methods such as the ASHRAE Handbook and ASHRAE Standard 62.1. Default values (wall U-values, heat from people, pipe sizes) come from named sources, and anything that depends on your site, such as solar radiation or equipment data, is an input you can see and change.</p>
+    <p>Results are for planning. For a final design or equipment selection, <a href="{{ url_for('product_enquiry') }}">talk to our engineers</a>.</p>
+  </div>
+</section>
+{% endblock %}
