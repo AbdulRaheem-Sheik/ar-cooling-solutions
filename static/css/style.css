@@ -937,6 +937,9 @@ a.contact-card:hover { transform: translateY(-3px); border-color: var(--ring); b
 .calc-section { margin: 26px 0 0; padding: 0; border: 0; min-width: 0; }
 .calc-section legend { width: 100%; margin-bottom: 14px; padding-bottom: 8px; border-bottom: 1px solid var(--line); color: var(--accent); font: 600 11px/1.4 var(--font-display); letter-spacing: .12em; text-transform: uppercase; }
 .calc-input { display: flex; min-width: 0; }
+/* VRF indoor units: one row per unit type (name, capacity, quantity). */
+.calc-section-indoor-units .form-grid { grid-template-columns: 1.2fr 1fr .8fr; gap: 14px 12px; }
+.calc-section-indoor-units .optional-label { display: none; }
 .calc-input input { flex: 1 1 auto; min-width: 0; }
 .calc-input.has-unit input, .calc-input:has(.calc-unit) input { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .form-field .calc-input select, .calc-unit { flex: 0 0 auto; width: auto; max-width: 48%; margin-left: -1px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 0 14px 14px 0; background: var(--surface-2); color: var(--ink-soft); font-size: 12px; }

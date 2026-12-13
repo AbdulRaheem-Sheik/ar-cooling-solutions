@@ -60,7 +60,7 @@
 
     {% for section in ns.sections %}
     {% set section_fields = calc.fields|selectattr("section", "equalto", section)|list %}
-    <fieldset class="calc-section" data-calc-section{% if not (section_fields|map(attribute="name")|select("in", active)|list) %} hidden{% endif %}>
+    <fieldset class="calc-section calc-section-{{ section|lower|replace(' ', '-')|replace('&', 'and') }}" data-calc-section{% if not (section_fields|map(attribute="name")|select("in", active)|list) %} hidden{% endif %}>
       <legend>{{ section }}</legend>
       <div class="form-grid">
         {% for f in section_fields %}
