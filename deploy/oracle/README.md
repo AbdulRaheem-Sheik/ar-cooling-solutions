@@ -100,7 +100,7 @@ site (or keep it as a fallback until you're confident).
 | Apply changes to the server setup (Caddyfile, service files) | `sudo bash /opt/ar-cooling/deploy/oracle/setup.sh arcooling.in main` |
 | See the app's logs | `sudo journalctl -u ar-cooling -f` |
 | Restart the app | `sudo systemctl restart ar-cooling` |
-| Back up the database to your PC | from PowerShell: `scp -i <key> ubuntu@<IP>:/var/lib/ar-cooling/ar_cooling.db .` |
+| Back up all server data to your PC | see "Copy everything to your PC" under Social posts below (one copy of `/var/lib/ar-cooling/` holds the content database, enquiries and social posts; enquiries are customers' details, so keep it private) |
 
 Admin edits live in the server's database (`/var/lib/ar-cooling/ar_cooling.db`), which
 updates never touch. Changes you push to `data/` in git only reach a database that is
@@ -139,3 +139,104 @@ then those enquiries show as failed in the admin (still saved) and can be sent a
 To back up enquiries (the file holds customers' details: keep every copy private), on the
 server run `sudo install -m 600 -o ubuntu /var/lib/ar-cooling/enquiries.db ~/enquiries-backup.db`,
 then from PowerShell `scp -i <key> ubuntu@<IP>:enquiries-backup.db .`, then delete the server copy.
+
+## Social posts
+
+New social posts are no longer added to `data/social/posts.json` in git. The daily posting
+task draws each post's two pictures and sends the post straight to the website over HTTPS
+(`POST /api/social/posts`), which publishes it at `https://arcooling.in/go/<id>/` within
+seconds. No pull request, no merge. The older posts in `posts.json` stay exactly where they
+are and keep working at the same addresses.
+
+### Turn it on (once)
+
+1. Make a token on the server:
+   `python3 -c "import secrets; print(secrets.token_urlsafe(32))"` (a 43-character secret).
+2. `sudo nano /etc/ar-cooling.env` and add a line `AR_SOCIAL_API_TOKEN=<the token>`.
+3. `sudo bash /opt/ar-cooling/deploy/oracle/setup.sh arcooling.in main`. This restarts the
+   website (so it reads the token) and turns on the nightly backup below.
+   (`sudo systemctl restart ar-cooling` alone also turns on the API, but not the backup.)
+4. In claude.ai, **Settings → Capabilities**, add `arcooling.in` to the posting task's allowed
+   domains, and put the same token in the task's secret / environment settings as
+   `AR_SOCIAL_API_TOKEN`. Never paste it into the task's written instructions, a file in git,
+   or a chat.
+
+Until the token is set (or if it is shorter than 32 characters), the API refuses every request
+and the rest of the site works as normal. Ten wrong tokens from one address in 15 minutes
+block that address for 15 minutes.
+
+**To replace the token** (e.g. if it may have leaked): make a new one, change the line in
+`/etc/ar-cooling.env`, `sudo systemctl restart ar-cooling`, and update the task's setting.
+
+### How the posting task uses it
+
+```
+python tools/make_social_posts.py --post post.json --out /tmp/social --send   # draw and publish
+python tools/make_social_posts.py --list                                       # ids and topics on the site
+python tools/make_social_posts.py --delete 2026-12-29-1                        # remove a post sent by mistake
+```
+
+The task posts the `share_url` that comes back. It no longer edits `posts.json` or
+`plan.json`; it plans topics from `--list`. An id is used once only: a repeat (or an id of a
+deleted post) is refused with 409, because X, Facebook and LinkedIn keep the old card for an
+address they have already seen.
+
+### Checking and removing posts
+
+Log in at `https://arcooling.in/admin` → **Open social posts**. Every post is listed, newest
+first, marked **Server** (sent by the task; can be deleted) or **Git** (older; view-only).
+A post's page shows both pictures, with **Open / save for Instagram** for the square one, and
+the caption and hashtags ready to copy. Deleting asks you to confirm, because links already
+shared for that post stop working.
+
+On the server, `sudo journalctl -u ar-cooling | grep "Social post"` shows "created" and
+"deleted" lines (ids only; the token is never logged).
+
+### Where they are kept
+
+| What | Where |
+|---|---|
+| Post text | `/var/lib/ar-cooling/social/posts.db` |
+| Share cards (1200x630) | `/var/lib/ar-cooling/social/card/<id>.jpg`, public at `https://arcooling.in/media/social/<id>.jpg` |
+| Square pictures (1080x1080) | `/var/lib/ar-cooling/social/square/<id>.jpg`, public at `https://arcooling.in/media/social/square/<id>.jpg` |
+
+Updates from GitHub and `store.py import --replace` never touch this folder. Each post takes
+about 0.5 MB, roughly 0.5 GB a year at 3 posts a day. Check disk use now and then with
+`du -sh /var/lib/ar-cooling` and `df -h /`.
+
+### Nightly backup
+
+Every night at about 02:30 (India time) the server copies the social posts and pictures to
+`/var/backups/ar-cooling/social/<date>/` and keeps the last 7 days. The pictures are
+hard-linked, so the copies use almost no extra space.
+
+- See when it last ran and will run next: `systemctl list-timers ar-cooling-backup.timer`
+- See its result: `sudo journalctl -u ar-cooling-backup -n 5` ("Backed up N posts to ...")
+- Run it now: `sudo systemctl start ar-cooling-backup`
+
+This copy is on the same disk as the website. It protects against mistakes (a wrong delete),
+**not** against losing the server. Keep an off-server copy too (below).
+
+**To restore a deleted post or everything from a night's copy:**
+```
+sudo systemctl stop ar-cooling
+cd /var/backups/ar-cooling/social/<date>
+sudo cp -a --update=none card square /var/lib/ar-cooling/social/    # adds back missing pictures only
+sudo rm -f /var/lib/ar-cooling/social/posts.db-wal /var/lib/ar-cooling/social/posts.db-shm
+sudo cp posts.db /var/lib/ar-cooling/social/posts.db
+sudo chown -R arcooling:arcooling /var/lib/ar-cooling/social
+sudo systemctl start ar-cooling
+```
+Posts sent after that night are lost by this restore (their pictures stay on disk unused), so
+copy the current folder aside first if in doubt.
+
+### Copy everything to your PC (off-server backup)
+
+One copy of `/var/lib/ar-cooling/` covers the content database, the enquiries and the social
+posts. It contains customers' enquiry details: keep every copy private and delete the
+temporary one on the server afterwards. On the server:
+```
+sudo tar -czf ~/ar-cooling-backup.tgz -C /var/lib ar-cooling && sudo chown ubuntu ~/ar-cooling-backup.tgz && chmod 600 ~/ar-cooling-backup.tgz
+```
+then from PowerShell on your PC `scp -i <key> ubuntu@<IP>:ar-cooling-backup.tgz .`, then on
+the server `rm ~/ar-cooling-backup.tgz`.

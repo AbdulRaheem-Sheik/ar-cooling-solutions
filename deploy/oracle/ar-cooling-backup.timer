@@ -1,0 +1,13 @@
+# Runs the nightly social posts backup (ar-cooling-backup.service) at about 02:30 India time.
+# Installed by setup.sh. Turn off with: sudo systemctl disable --now ar-cooling-backup.timer
+[Unit]
+Description=Nightly backup of AR Cooling Solutions social posts
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 Asia/Kolkata
+RandomizedDelaySec=10min
+# If the server was off at 02:30, run once soon after it starts.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

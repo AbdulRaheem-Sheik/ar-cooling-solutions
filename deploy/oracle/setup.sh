@@ -10,15 +10,19 @@
 #
 # What it sets up:
 #   /opt/ar-cooling              the code (from GitHub) and its Python packages
-#   /var/lib/ar-cooling/         the content database (survives updates)
+#   /var/lib/ar-cooling/         the content database, enquiries and social posts (survive updates)
+#   /var/backups/ar-cooling/     nightly copies of the social posts (last 7 days)
 #   /etc/ar-cooling.env          secret key, admin login and settings (private)
 #   ar-cooling service           runs the app (serve.py), restarts it if it stops
+#   ar-cooling-update timer      pulls new code from GitHub every 5 minutes
+#   ar-cooling-backup timer      copies the social posts every night
 #   Caddy                        HTTPS for the domain, forwards visitors to the app
 set -euo pipefail
 
 REPO="https://github.com/AbdulRaheem-Sheik/ar-cooling-solutions.git"
 APP_DIR=/opt/ar-cooling
 DATA_DIR=/var/lib/ar-cooling
+BACKUP_DIR=/var/backups/ar-cooling
 ENV_FILE=/etc/ar-cooling.env
 APP_USER=arcooling
 
@@ -61,6 +65,7 @@ main() {   # everything runs inside a function, so updating this file mid-run is
   step "Creating the app user and folders"
   id "$APP_USER" &>/dev/null || useradd --system --home-dir "$APP_DIR" --shell /usr/sbin/nologin "$APP_USER"
   install -d -o "$APP_USER" -g "$APP_USER" -m 750 "$DATA_DIR"
+  install -d -o "$APP_USER" -g "$APP_USER" -m 700 "$BACKUP_DIR"
 
   step "Getting the code (branch: $branch)"
   if [[ -d "$APP_DIR/.git" ]]; then
@@ -101,6 +106,14 @@ AR_ENQUIRY_INBOX_GENERAL=enquiry@arcooling.in
 AR_ENQUIRY_INBOX_PARTS=
 AR_ENQUIRY_INBOX_SERVICE=
 AR_ENQUIRY_INBOX_COMMERCIAL=
+
+# Social posts API: the daily posting task sends new posts here (see deploy/oracle/README.md).
+# Off until set. 32+ characters; make one with:
+#   python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+# Keep it here and in the posting task's secret settings only.
+AR_SOCIAL_API_TOKEN=
+# Where server posts and their pictures are kept; default $DATA_DIR/social.
+# AR_SOCIAL_DIR=
 EOF
     echo "Created $ENV_FILE with a new secret key."
   else
@@ -119,6 +132,12 @@ EOF
   install -m 644 "$APP_DIR/deploy/oracle/ar-cooling-update.timer" /etc/systemd/system/ar-cooling-update.timer
   systemctl daemon-reload
   systemctl enable -q --now ar-cooling-update.timer
+
+  step "Turning on the nightly social posts backup (last 7 days in $BACKUP_DIR)"
+  install -m 644 "$APP_DIR/deploy/oracle/ar-cooling-backup.service" /etc/systemd/system/ar-cooling-backup.service
+  install -m 644 "$APP_DIR/deploy/oracle/ar-cooling-backup.timer" /etc/systemd/system/ar-cooling-backup.timer
+  systemctl daemon-reload
+  systemctl enable -q --now ar-cooling-backup.timer
 
   step "Configuring Caddy (HTTPS) for $domain"
   sed "s/{DOMAIN}/$domain/g" "$APP_DIR/deploy/oracle/Caddyfile" > /etc/caddy/Caddyfile

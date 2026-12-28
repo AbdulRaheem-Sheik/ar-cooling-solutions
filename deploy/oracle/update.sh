@@ -6,7 +6,9 @@
 #   Run it now:     sudo systemctl start ar-cooling-update
 #   See its log:    sudo journalctl -u ar-cooling-update -n 20
 #
-# Covers code, templates, static files and social posts. Changes to the server setup
+# Covers code, templates, static files and the pictures of the older social posts kept in
+# git. New social posts live in /var/lib/ar-cooling/social and are never touched by an
+# update. Changes to the server setup
 # itself (Caddyfile, ar-cooling.service, new system packages) still need setup.sh.
 set -euo pipefail
 
