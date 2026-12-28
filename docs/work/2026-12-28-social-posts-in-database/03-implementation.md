@@ -76,4 +76,42 @@ and keeping 7 days. Waitress caps request bodies at 3 MiB.
 - (follow-up) Record the commit hash in 03-implementation.md
 
 ## Rework log
-(none yet)
+
+### Rework round 1
+The coordinator asked for the three should-fix findings in 05-review.md and four of the nits
+before merge. Nit 6 (shadowed server posts) was left as is, as the review allows. 04 had no
+must-fix defects. Its minor defects 1–3 are the same issues as review findings 5, 3 and 4.
+
+| Issue | Fix |
+|---|---|
+| 05 #1 (should-fix): the restore steps fail with "Permission denied" | `deploy/oracle/README.md`: the restore is now numbered steps, all with `sudo` and full paths. Step 1 finds the date folder (`sudo ls /var/backups/ar-cooling/social`) and explains that it is named after the India date. Step 2 copies the current folder aside (`sudo cp -a /var/lib/ar-cooling/social /var/lib/ar-cooling/social-before-restore`). Step 3 restores, using an example date in the three places it appears, then says how to remove the aside copy. |
+| 05 #2 (should-fix): the client sends the token over http and follows redirects | `tools/social_api.py`: `check_url()`, used by `base_url()`, accepts only `https://` with a host, or `http://` whose parsed host is `127.0.0.1`, `localhost` or `::1`. So `http://localhost@evil.example` and `http://localhost.evil.example` are refused. Every request goes through `OPENER`, built with `NoRedirects` (`redirect_request` returns `None`). A 3xx then arrives as an `HTTPError`, and `call()` turns it into an `ApiError` naming the code and `Location`. The token is never in the message. The docstring and `deploy/oracle/README.md` explain the rule. |
+| 05 #3 / 04 defect 2 (should-fix): backup folder dated the day before | `deploy/oracle/ar-cooling-backup.service`: `Environment=TZ=Asia/Kolkata`, with a comment explaining why. `systemd-analyze verify` only reports the missing `/opt/ar-cooling/.venv` (expected here). |
+| 05 #4 / 04 defect 3 (nit): `--keep` with no value gives a traceback | `social_posts.py` `_cli`: `IndexError`/`ValueError` from `--keep` or `--date` prints a one-line hint and the usage text, then exits 2. Nothing is created. |
+| 05 #5 / 04 defect 1 (nit): invalid `font: … inherit` | `templates/admin_social_post.html`: `.button` and `textarea` now use `font-family: inherit` plus separate size, weight and line-height properties. The page font comes from `style.css`. |
+| 05 #7 (nit): wrong tokens are not logged | `app.py` `social_api_auth`: each 401 logs `Social API: wrong token from <address> at <local ISO time>` (WARNING, `ar_cooling.social`). Nothing that was sent is logged. Blocked (429) requests are turned away before this line, so there are at most 10 lines per address per 15 minutes. The README says how to look for these lines. |
+| 05 #8 (nit): backup test temp folder left behind | `tools/check_site.py`: the backup test runs in a `TemporaryDirectory` next to the test social folder (same disk, so hard links still work). The SQLite connection is closed before cleanup, so this also works on Windows. A check confirms the folder is gone. |
+| Coordinator: checks for the URL and redirect rules | `tools/check_site.py` `check_social_client()` (4 checks): 10 refused and 5 allowed addresses; a plain `http://` address refused before anything is sent; a local redirecting server shows that send, list and delete each raise a "redirect" error, that the redirect target is never requested, and that the POST stays a POST; the tool's `OPENER` contains `NoRedirects`. Also new in `check_social()`: the wrong-token log lines match exactly `address at time`, the backup folder is removed, and `--keep` / `--date` with no value give the usage text (2 checks). |
+
+**Deviation (rework):** R6 said "logs carry ids only". At the coordinator's request, the
+wrong-token line also carries the client address and time. It never carries the token or
+anything else that was sent.
+
+**Test note:** the redirect test swaps `social_api.OPENER` for one built the same way
+(`NoRedirects`) but with no proxy, so a proxy set on the PC cannot get in the way. A separate
+check makes sure the real `OPENER` uses `NoRedirects`. As a mutation test, I made
+`redirect_request` follow redirects again: the check failed, showing the token-carrying GET to
+`/moved/...`. I then put the code back.
+
+**Checks run (rework):**
+- `python tools/check_site.py` (Linux, venv in /tmp from `requirements.txt`): **ALL CHECKS
+  PASSED**. This includes the new "Social posts sending tool" section and the 4 new checks in
+  "Social posts API and admin".
+- `python tools/build_static.py`: "Built 176 pages + 404 … All internal links and sitemap OK".
+- `social_posts.py backup /tmp/xb --keep abc`: usage text, exit 2, no folder made.
+- `systemd-analyze verify deploy/oracle/ar-cooling-backup.service`: only the expected
+  missing-interpreter message.
+
+**Commits (rework):**
+- `4c03f08` Social posts rework: https-only sending, no redirects, India-time backups, restore steps
+- (follow-up) This rework log, plus 04-test-report.md and 05-review.md
