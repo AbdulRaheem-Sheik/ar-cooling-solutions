@@ -128,3 +128,93 @@ Notes, not defects:
 - Backup on the server: `sudo systemctl start ar-cooling-backup`, then
   `journalctl -u ar-cooling-backup -n 5`. Confirm the hard links (`stat -c %h`) and the
   folder date.
+
+## Re-test after rework round 1 — PASS
+
+### Environment
+- Branch `feature/social-posts-in-database`, commit `4f3310b` (rework code in `4c03f08`).
+  The working tree was clean before and after; no code was changed.
+- Linux, the same throwaway venv in `/tmp` (from `requirements.txt`), system Chrome 158 through
+  Playwright. Real Waitress (`serve.py`) on ports 18181/18182 with throwaway content,
+  enquiries and social folders, a random 43-character token and a test-only admin login.
+  No real customer data, no real admin password, no requests to the live server.
+- Probe scripts: `/tmp/rt1/urls.py`, `redir.py`, `conn.py`, `browser.py`, `mk.py`, `del.py`,
+  `off.py`, plus the earlier `/tmp/ttest/acc.py`.
+
+### Regression
+- `tools/check_site.py`: **ALL CHECKS PASSED** (137 PASS lines), including the new "Social
+  posts sending tool" section and the static build. `static build has share pages for the 9
+  git posts only` passed.
+- `tools/build_static.py`: "Built 176 pages + 404 ... All internal links and sitemap OK".
+  `_site/go/` holds the 9 git ids only. `git status` was clean afterwards.
+
+### Rework items
+| Item | Result | Evidence |
+|---|---|---|
+| https only (`check_url`) | PASS (one minor gap, defect R1) | `/tmp/rt1/urls.py`, 32 addresses. **Refused:** `http://localhost@evil.example`, `http://localhost.evil.example`, `http://127.0.0.1.evil.example`, `http://evil.example`, `http://arcooling.in`, `http://140.245.253.10`, `HTTP://evil.example`, `ftp://localhost`, `https://`, `https:///x`, `http://`, `localhost:8080`, `//arcooling.in`, `http://[::1` (broken), `http://127.0.0.2`, `http://0.0.0.0:8080`, `http://evil.example#@localhost`, `http://user:pw@evil.example`, `http://localhost:80@evil.example`, `javascript:`, `file:`. **Allowed:** `https://arcooling.in` (with or without a slash, upper case, spaces around it), `http://127.0.0.1:8080`, `http://localhost:18080`, `http://LOCALHOST:8080`, `http://[::1]:8080`. Also allowed: `http://evil.example\@localhost` and `http://evil.example@localhost:8080` (see R1). `make_social_posts.py --list` and `social_api.py list` with `http://localhost@evil.example` gave the plain message and exit 1. Nothing was sent, and the token was not in the output. |
+| No redirects | PASS | `/tmp/rt1/redir.py`: a local server answered 301, 302, 303, 307 and 308 to `send`, `list_posts` and `delete` (15 cases), using the tool's real `OPENER`. Every case raised `ApiError` with "answered with a redirect (HTTP nnn) to …/moved/…". The server got exactly one request per call (POST, GET or DELETE as sent), and the `/moved/` target was **never** requested. The token was not in any message. The CLI gave exit 1 and its output had no token. `OPENER.handlers` contains `NoRedirects`. Not tested: a redirect over real https (no TLS test server). The handler does not depend on the scheme. |
+| Wrong-token log line | PASS | Waitress log after 7 wrong headers, a query-string token, an `x` token and a `nope` token: exactly 10 lines `WARNING ar_cooling.social: Social API: wrong token from 127.0.0.1 at 2026-12-28T19:38:10+05:30`. The full token appears 0 times, its first 16 characters 0 times, and the sent values (`wrong-…`, `Basic`, `nope`) 0 times. After the 10th failure, the right token and 3 more wrong ones all gave 429, and **no further log lines** were written (still 10). With the API switched off (403), no line is written. The extra address and time go beyond R6; the coordinator accepted this. |
+| TZ in backup service | PASS | `ar-cooling-backup.service` has `Environment=TZ=Asia/Kolkata`. `systemd-analyze verify` only complains about the missing `/opt/ar-cooling/.venv/bin/python`, as expected here. Neither `setup.sh` nor `.env.example` sets `TZ`, so `EnvironmentFile` (which would win) does not override it. I simulated the 02:34 IST run (21:04 UTC on 4 Jan) through `backup()` with `date.today()` pinned to that moment: with `TZ=UTC` the folder was `2027-01-04` (the old defect), and with `TZ=Asia/Kolkata` it was `2027-01-05`. |
+| `--keep` / `--date` with no value | PASS | `backup /tmp/rt1/bk` with `--keep`, `--date`, `--keep abc`, `--date 2027-13-01`, `--keep 3 --date`, `--date 2027-01-05 --keep`: each printed "--keep needs a number and --date a date (YYYY-MM-DD)." and the usage text, then exited 2. No traceback, and no folder created. `--keep 2 --date 2027-01-05` worked (exit 0). `--keep 0` and `--keep -1` still keep that night's copy. `backup` with no folder → usage, exit 2. |
+| Admin caption font (real Chrome) | PASS | Chrome 158 at 390 px and 1366 px, `/admin/social/2031-04-02-1`, computed styles: the textarea is `Inter, system-ui, …` 14px with a 21px line height (= 1.5); `.button` and `.button.danger` are `Inter, …` 13px, weight 700, 13px line height. Both match `body`'s font family. The markup no longer has any `font: … inherit` shorthand. Page width is 390 at phone size (no sideways scroll). Screenshot `/tmp/rt1/detail-phone.png` checked: the caption is in the site font. |
+| Restore steps | PASS | Read against the backup layout: `ExecStart` writes to `/var/backups/ar-cooling/social/<date>/{posts.db,card/,square/}`, which matches the README paths. The example date appears in exactly the 3 places the text says. Every command has `sudo` and a full path, with no `cd`. Simulation in `/tmp/rt1/var` (the README commands extracted from the file, `/var/` rewritten to the sandbox, `systemctl` = stop/start Waitress, `chown` skipped because I am not root): create post → `backup --date 2027-01-05` (pictures link count 2) → API delete (`/go/` 404) → ran the commands in order, each with exit 0 → `/go/2031-04-02-1/` and both pictures 200 again. `social-before-restore` held the before-restore state. |
+
+### Core API and security probes (re-run)
+- **Waitress + curl:**
+  - Create → 201 with the share, card and square URLs. A re-send → 409.
+  - `/go/` → 200, with an escaped `<b>` and Telugu text in the title. og:image is the
+    `/media/` card, and the page redirects with `location.replace("/services/repair/")`.
+  - Card → 200 `image/jpeg`, nosniff, `public, max-age=31536000, immutable`, with the same
+    bytes as the upload. Square → 200.
+  - The token list gave 10 posts, server first. A git-post DELETE → 403.
+  - A 4.5 MB upload → 413 in 11 ms, and the same upload chunked → 413.
+- **Auth:**
+  - No header, wrong token, token minus or plus one character, `Basic`, no scheme, empty
+    Bearer, and the token in the query string all gave 401, with
+    `WWW-Authenticate: Bearer` and `no-store`. The body never echoes the token.
+  - After 10 failures → 429, even with the right token.
+  - Token unset, 31 characters, or 40 spaces → 403 for GET, POST and DELETE. `/` and the git
+    `/go/` page still gave 200, an unknown `/go/` gave 404, and no trailing slash gave 308.
+- **Admin (curl with a cookie jar):**
+  - Logged out, `/admin/social` and its detail page → 302 to login, and a delete → 400.
+  - Logged in, a delete with no CSRF or a forged CSRF → 400, without the tick → not deleted,
+    and a git post → not deleted (it still works).
+  - A proper delete → 302 to the list, then `/go/` and both pictures → 404 and the files are
+    gone.
+  - The server log has only the created/deleted ids and the wrong-token lines.
+- **`/tmp/ttest/acc.py` (150 probes):** 148 PASS, 2 FAIL. Both failures also occur, exactly the
+  same, on the pre-rework commit `8e3c740` (run in a temporary worktree), so they are not
+  regressions. They are faults in my script, not in the app:
+  - "AC5 nothing saved": the last case in that block is not a bad request. The test client
+    rebuilds the multipart header, so it is a valid post (201).
+  - "Content-Length > 3MiB (route)": the test client overwrites `Content-Length`.
+  - The 413 itself is shown by check_site's route check and by Waitress above.
+
+### Defects (re-test)
+No must-fix or should-fix defects. Defects 1–3 from the first round are fixed.
+
+R1. **minor**: `check_url` accepts `http://evil.example\@localhost`. Python's `urlsplit` takes
+   the host as `localhost`. urllib, though, passes the whole `evil.example\@localhost` to DNS,
+   which fails, so nothing is sent when there is no proxy (`/tmp/rt1/conn.py`:
+   `connect -> ('evil.example\\@localhost', 8080)`). A plain-http request could reach
+   `evil.example` only if it went through an HTTP proxy that reads the backslash the way
+   browsers do. The address is set by the owner, not by visitors.
+   *Steps:* `check_url("http://evil.example\\@localhost")`.
+   *Expected:* refused (no user-info or backslash in a plain-http address).
+   *Actual:* allowed.
+   The same applies to `http://anything@localhost:8080`: it is allowed but can never connect
+   (a confusing "could not reach" error, no leak).
+
+Notes, not defects:
+- Restore step 2 copies the live folder aside while the website is still running. Posts are
+  written rarely, and `cp -a` also takes the WAL file, so this is fine in practice. Doing it
+  after `systemctl stop` would make the copy certain to be consistent.
+- `sudo ls /var/backups/ar-cooling/social` gives "No such file" until the first nightly copy
+  has run.
+- `check_url`'s refusal message repeats the address as typed. If someone ever put a password
+  in that address (`http://user:pw@…`), it would be printed. The real token is never in it.
+
+### Verdict
+**PASS.** check_site.py and build_static.py pass, every rework item works as described, and
+the core API and security probes show no regression. One minor defect (R1) remains. It is not
+blocking.

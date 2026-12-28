@@ -182,3 +182,92 @@ I checked these points and found no problem:
   server posts then give 404. Their data stays in `/var/lib/ar-cooling/social` and comes back
   when the code is restored. To stop the timer:
   `sudo systemctl disable --now ar-cooling-backup.timer`.
+
+---
+
+# Re-review after rework round 1 — APPROVE
+
+Rework diff `8e3c740..4f3310b` (code in `4c03f08`), read together with "Rework round 1" in
+03-implementation.md and "Re-test after rework round 1" in 04-test-report.md (PASS).
+
+## Summary
+All three should-fix findings are fixed, and so are nits 4, 5, 7 and 8. Nit 6 is left as is,
+which the first review allowed. The changes are small and stay inside the files the findings
+named. `tools/check_site.py` gains real checks for each fix: refused and allowed URLs, a
+local redirecting server, the exact form of the log line, the temp folder being removed,
+and the option errors. The developer's mutation test, which turned redirects back on and
+saw the check fail, shows the redirect check really tests something. There are no new
+packages and no `data/` changes, and all four commits on the branch carry the trailer. The
+public URLs, `/go/<id>/` and the static build are unchanged (the tester's build: 176 pages,
+9 git share pages).
+
+The wrong-token log line (address and time) is a change to R6 that the coordinator accepted.
+It logs nothing that was sent, and the rate limit caps it at 10 lines per address per
+15 minutes, because blocked requests return before the line. That is acceptable.
+
+## Should-fix items from the first review
+1. **Restore steps (finding 1): resolved.** `deploy/oracle/README.md` restore section: every
+   command uses `sudo` and a full path, and there is no `cd`. Step 1 finds the date folder.
+   Step 2 gives the real "copy aside" command. Step 3 uses one example date in the three
+   places it appears. The paths match `ExecStart`. `cp --update=none` needs coreutils 9.3 or
+   newer, and Ubuntu 24.04 ships 9.4. The tester ran the extracted commands in a sandbox, and
+   the deleted post came back.
+2. **Token over http / redirects (finding 2): resolved.**
+   - `tools/social_api.py` `check_url`: only `https://` with a host, or `http://` to
+     127.0.0.1, localhost or ::1, is accepted. `http://arcooling.in`, the IP address and
+     `localhost.evil.example` are refused.
+   - `OPENER` with `NoRedirects`: a 3xx becomes an `ApiError` that names the code and the
+     `Location`. The token is not followed to the new address, and a POST cannot turn into
+     a GET that looks like success.
+   - Neither error message contains the token.
+3. **Backup folder date (finding 3): resolved.** `deploy/oracle/ar-cooling-backup.service`
+   now has `Environment=TZ=Asia/Kolkata`. `/etc/ar-cooling.env` does not set `TZ`, so it
+   does not override this. The tester's run at a pinned 21:04 UTC gave the India date.
+
+Nits: `--keep`/`--date` with no value now print the usage text and exit 2 (`social_posts.py`
+`_cli`). The admin font rules are valid CSS, and Chrome confirms the site font. The backup
+test uses a `TemporaryDirectory` on the same disk, so the hard links are still tested. The
+wrong-token line is the nit 7 suggestion, with the coordinator's address-and-time variant.
+
+## Findings (rework round 1)
+1. **[nit]** `tools/social_api.py:40` (`check_url`), tester defect R1: the check reads the
+   host the way `urllib.parse.urlsplit` does (the part after the last `@`). The connection
+   is opened by `urllib.request`, which reads the host differently. So
+   `http://evil.example\@localhost` and `http://evil.example@localhost:8080` pass the check.
+   **R1 is not a must-fix.** I checked what actually happens with these addresses (Python
+   3.13, connection stubbed, nothing sent). `urllib.request` tries to connect to the literal
+   host `evil.example\@localhost` (or `evil.example@localhost`). That is not a name DNS can
+   resolve: its last label, `example\@localhost`, is not a real top-level domain and nobody
+   can register one. So the call fails with "Could not reach …". The token would not go to
+   `evil.example`, and it would not cross the internet in plain text. On top of that, the
+   address comes only from the owner's own task settings, not from visitors or other
+   outside input.
+   → Optional hardening, any time: in `check_url`, refuse any address whose network part
+   (`parts.netloc`) contains `@` or `\`. The API needs no user name in the address. Add both
+   examples to the `refused` list in `check_social_client`.
+2. **[nit]** `app.py:1382`: the time in the wrong-token line uses the server's local zone.
+   On the live server that is UTC (`+00:00`), while the rest of the app uses India time
+   (`enquiries.IST`). The journal stamps each line anyway, so nothing is lost.
+   → Optional: `datetime.now(enquiries.IST)`.
+
+## Requirements check (changes since the first review)
+- R6: met, with the change the coordinator accepted (the wrong-token line carries the
+  address and time, never what was sent). The client-side gap from finding 2 is closed.
+- R22: met. The restore steps now work as written.
+- Owner decision 2 (nightly backup): met. The folders carry the India date of the night.
+- R12: still met. The `--send` and `--list` paths go through `check_url` and `OPENER`.
+- All the other R# are unchanged from the first review: met.
+
+## Notes for deployment
+- **Uncommitted test report.** The "Re-test after rework round 1" section of
+  `04-test-report.md` is uncommitted in the working tree. Commit it (docs only, staged by
+  name) before the PR is merged, so the task folder is complete.
+- The owner steps in the first review's notes still apply. Step 2 (`setup.sh`) installs the
+  updated backup unit with the India time zone. If the unit was installed before this
+  rework, `setup.sh` (or `sudo systemctl daemon-reload`) picks up the change.
+- After the first nightly run, check that the folder under `/var/backups/ar-cooling/social`
+  is named with that night's India date.
+- `sudo journalctl -u ar-cooling | grep "wrong token"` now shows refused attempts. If lines
+  appear from the posting task's address, its token setting is out of date.
+- The task's `AR_SOCIAL_API_URL` must be exactly `https://arcooling.in`, or left unset. A
+  `www.` or `http://` address now stops with a clear message instead of failing silently.
