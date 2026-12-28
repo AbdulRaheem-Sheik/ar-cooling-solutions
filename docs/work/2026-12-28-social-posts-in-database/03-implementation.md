@@ -72,7 +72,8 @@ and keeping 7 days. Waitress caps request bodies at 3 MiB.
 - Not run here: Playwright drawing (no Chrome or Playwright in this workspace), `systemd-analyze verify` on the new units, `check_site.py --live` (the live site cannot be reached from here).
 
 ## Commits
-See the final message (hash recorded after commit).
+- `181ae16` Store new social posts on the server, sent by the posting task over a token API
+- (follow-up) Record the commit hash in 03-implementation.md
 
 ## Rework log
 (none yet)
