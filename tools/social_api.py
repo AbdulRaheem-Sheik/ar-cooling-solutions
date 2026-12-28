@@ -3,7 +3,10 @@
 Standard library only, so the posting task needs nothing extra to send a post.
 
     AR_SOCIAL_API_URL     the website (default https://arcooling.in; http://127.0.0.1:8080 to
-                          try it on a local serve.py)
+                          try it on a local serve.py). Must be https://; plain http:// is
+                          refused except for 127.0.0.1, localhost and [::1]. Redirects are
+                          never followed (the token would go with them), so use the exact
+                          address, without www.
     AR_SOCIAL_API_TOKEN   the secret token. Kept in the posting task's secret settings, never
                           in a file in git. It is sent only in the Authorization header and
                           never printed.
@@ -17,6 +20,7 @@ import os
 import secrets
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -27,8 +31,41 @@ class ApiError(Exception):
     """Something went wrong; the message is safe to print (it never contains the token)."""
 
 
+# Plain http is only allowed to this computer, for testing against a local serve.py. Anywhere
+# else the token would cross the internet unencrypted.
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def check_url(url):
+    """The address with no trailing slash, or ApiError if it is not https:// (or local http)."""
+    url = url.strip().rstrip("/")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        scheme, host = parts.scheme.lower(), (parts.hostname or "")
+    except ValueError:
+        scheme = host = ""
+    if scheme == "https" and host:
+        return url
+    if scheme == "http" and host in LOCAL_HOSTS:
+        return url
+    raise ApiError(f"AR_SOCIAL_API_URL must start with https:// (got {url!r}). Plain http:// is "
+                   "allowed only for http://127.0.0.1, http://localhost or http://[::1], because "
+                   "the token would otherwise be sent unencrypted.")
+
+
 def base_url():
-    return (os.environ.get("AR_SOCIAL_API_URL") or DEFAULT_URL).rstrip("/")
+    return check_url(os.environ.get("AR_SOCIAL_API_URL") or DEFAULT_URL)
+
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect. urllib would copy the token to the new address and turn a POST
+    into a GET, which can look like success although nothing was saved (e.g. www. -> 301)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None   # urllib then raises HTTPError with the 3xx code, handled in call()
+
+
+OPENER = urllib.request.build_opener(NoRedirects)
 
 
 def token():
@@ -61,9 +98,14 @@ def call(method, path, body=None, content_type=None):
         headers["Content-Type"] = content_type
     request = urllib.request.Request(base_url() + path, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with OPENER.open(request, timeout=60) as response:
             status, raw = response.status, response.read()
     except urllib.error.HTTPError as error:
+        if 300 <= error.code < 400:
+            raise ApiError(f"{base_url()} answered with a redirect (HTTP {error.code}) to "
+                           f"{error.headers.get('Location', '?')}. Nothing was sent on. Set "
+                           "AR_SOCIAL_API_URL to the exact address, e.g. https://arcooling.in "
+                           "(no www., no http://).") from None
         status, raw = error.code, error.read()
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         raise ApiError(f"Could not reach {base_url()} ({getattr(error, 'reason', error)}). Is the address "

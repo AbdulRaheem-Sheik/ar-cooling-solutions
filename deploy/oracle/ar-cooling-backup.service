@@ -14,6 +14,9 @@ Type=oneshot
 User=arcooling
 Group=arcooling
 EnvironmentFile=/etc/ar-cooling.env
+# The server clock is normally UTC (Oracle's Ubuntu default), where the 02:30 India-time run
+# is still the day before. India time makes each copy's folder carry the date of that night.
+Environment=TZ=Asia/Kolkata
 ExecStart=/opt/ar-cooling/.venv/bin/python /opt/ar-cooling/social_posts.py backup /var/backups/ar-cooling/social --keep 7
 Nice=10
 IOSchedulingClass=idle

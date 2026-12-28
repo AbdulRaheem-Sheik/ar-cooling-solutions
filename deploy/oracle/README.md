@@ -165,6 +165,11 @@ Until the token is set (or if it is shorter than 32 characters), the API refuses
 and the rest of the site works as normal. Ten wrong tokens from one address in 15 minutes
 block that address for 15 minutes.
 
+The task always talks to `https://arcooling.in` (the default). The sending tool refuses a
+plain `http://` address (except `127.0.0.1` / `localhost` for testing on your own PC), so the
+token is never sent unencrypted, and it does not follow redirects: if `AR_SOCIAL_API_URL` is
+set to e.g. `https://www.arcooling.in`, it stops with a message instead of sending the token on.
+
 **To replace the token** (e.g. if it may have leaked): make a new one, change the line in
 `/etc/ar-cooling.env`, `sudo systemctl restart ar-cooling`, and update the task's setting.
 
@@ -191,6 +196,9 @@ shared for that post stop working.
 
 On the server, `sudo journalctl -u ar-cooling | grep "Social post"` shows "created" and
 "deleted" lines (ids only; the token is never logged).
+`sudo journalctl -u ar-cooling | grep "wrong token"` shows refused attempts with the address
+and time only (never what was sent). A few in a row from one address means someone is guessing;
+if they come from the posting task, its token setting is out of date.
 
 ### Where they are kept
 
@@ -218,17 +226,35 @@ This copy is on the same disk as the website. It protects against mistakes (a wr
 **not** against losing the server. Keep an off-server copy too (below).
 
 **To restore a deleted post or everything from a night's copy:**
-```
-sudo systemctl stop ar-cooling
-cd /var/backups/ar-cooling/social/<date>
-sudo cp -a --update=none card square /var/lib/ar-cooling/social/    # adds back missing pictures only
-sudo rm -f /var/lib/ar-cooling/social/posts.db-wal /var/lib/ar-cooling/social/posts.db-shm
-sudo cp posts.db /var/lib/ar-cooling/social/posts.db
-sudo chown -R arcooling:arcooling /var/lib/ar-cooling/social
-sudo systemctl start ar-cooling
-```
-Posts sent after that night are lost by this restore (their pictures stay on disk unused), so
-copy the current folder aside first if in doubt.
+
+The backup folder is private to the website's user, so every command below needs `sudo` and
+full paths (a plain `cd` into it fails with "Permission denied").
+
+1. See which nights are kept. Each folder is named after the India date of the night it was
+   made, e.g. `2027-01-05`:
+   ```
+   sudo ls /var/backups/ar-cooling/social
+   ```
+2. Copy the current posts aside first, so you can go back if the restore was a mistake
+   (if that folder already exists from an earlier restore, remove or rename it first):
+   ```
+   sudo cp -a /var/lib/ar-cooling/social /var/lib/ar-cooling/social-before-restore
+   ```
+3. Restore, replacing `2027-01-05` with the date you picked in step 1 (three places):
+   ```
+   sudo systemctl stop ar-cooling
+   sudo cp -a --update=none /var/backups/ar-cooling/social/2027-01-05/card /var/backups/ar-cooling/social/2027-01-05/square /var/lib/ar-cooling/social/
+   sudo rm -f /var/lib/ar-cooling/social/posts.db-wal /var/lib/ar-cooling/social/posts.db-shm
+   sudo cp /var/backups/ar-cooling/social/2027-01-05/posts.db /var/lib/ar-cooling/social/posts.db
+   sudo chown -R arcooling:arcooling /var/lib/ar-cooling/social
+   sudo systemctl start ar-cooling
+   ```
+   The `cp -a --update=none` line adds back missing pictures only (the ones still there are
+   the same files).
+
+Posts sent after that night are lost by this restore (their pictures stay on disk unused);
+they are still in `/var/lib/ar-cooling/social-before-restore` from step 2. When everything
+works, remove that folder: `sudo rm -r /var/lib/ar-cooling/social-before-restore`.
 
 ### Copy everything to your PC (off-server backup)
 

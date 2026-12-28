@@ -14,7 +14,11 @@ admin password are never touched:
     pictures (image/jpeg, nosniff); wrong or missing tokens, bad fields, bad targets and bad
     pictures are refused and save nothing; repeats get 409; the admin Social posts pages list,
     show and delete (CSRF and a confirmation needed); a re-import of the content keeps them;
-    the log names ids only; the nightly backup copy works and keeps the newest copies
+    the log names ids only (wrong tokens: address and time, never what was sent); the
+    nightly backup copy works and keeps the newest copies; a backup option with no value
+    gives the usage text
+  - social posts sending tool (tools/social_api.py): refuses plain http:// except
+    127.0.0.1 / localhost / [::1], and never follows a redirect (the token is not sent on)
   - admin: locked when logged out, login with the security token works, a wrong password
     and a form without the token are refused, the dashboard and an edit page open
   - sitemap.xml lists exactly the public pages (no admin, share or thank-you pages), each
@@ -598,6 +602,13 @@ def check_social(site):
     blocked = client.get("/api/social/posts", headers={"Authorization": f"Bearer {token}"}).status_code
     failures_limiter.hits.clear()
     check(blocked == 429, "after 10 wrong tokens the address is blocked, even with the right one (429)", str(blocked))
+    wrong_lines = [line for line in seen_log if "wrong token" in line]
+    # Exactly "address at time": nothing else fits the pattern, so nothing sent can be in it.
+    check(len(wrong_lines) >= failures_limiter.limit
+          and all(re.fullmatch(r"Social API: wrong token from [0-9a-fA-F.:]+ at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d", line)
+                  for line in wrong_lines),
+          "each wrong token is logged with address and time only, never what was sent",
+          f"{len(wrong_lines)} lines")
 
     # Field checks (AC5): each refused with its field named, nothing saved
     before, files_before = server_count(), folder_files()
@@ -710,19 +721,127 @@ def check_social(site):
 
     # Nightly backup: dated copies, only the newest kept, pictures hard-linked
     send(fields(id="2030-01-18-1", date="2030-01-18"))
-    backups = Path(tempfile.mkdtemp(prefix="ar-backup-"))
-    for day in ("2030-02-01", "2030-02-02", "2030-02-03"):
-        count = social_posts.backup(backups, keep=2, today=date.fromisoformat(day))
-    kept = sorted(p.name for p in backups.iterdir())
-    copy = backups / "2030-02-03"
     import sqlite3
-    with sqlite3.connect(copy / "posts.db") as conn:
-        copied = {row[0] for row in conn.execute("SELECT id FROM social_posts")}
-    linked = (copy / "card" / "2030-01-18-1.jpg").read_bytes() == card
-    if os.name != "nt":
-        linked = linked and (copy / "card" / "2030-01-18-1.jpg").stat().st_ino == social_posts.picture_file("2030-01-18-1", "card").stat().st_ino
+    # Next to the live social folder (same disk), so hard links work; removed afterwards.
+    with tempfile.TemporaryDirectory(prefix="ar-backup-", dir=social_posts.data_dir().parent) as temp_dir:
+        backups = Path(temp_dir)
+        for day in ("2030-02-01", "2030-02-02", "2030-02-03"):
+            count = social_posts.backup(backups, keep=2, today=date.fromisoformat(day))
+        kept = sorted(p.name for p in backups.iterdir())
+        copy = backups / "2030-02-03"
+        conn = sqlite3.connect(copy / "posts.db")
+        try:
+            copied = {row[0] for row in conn.execute("SELECT id FROM social_posts")}
+        finally:
+            conn.close()   # Windows cannot delete the folder while the file is open
+        linked = (copy / "card" / "2030-01-18-1.jpg").read_bytes() == card
+        if os.name != "nt":
+            linked = linked and (copy / "card" / "2030-01-18-1.jpg").stat().st_ino == social_posts.picture_file("2030-01-18-1", "card").stat().st_ino
     check(kept == ["2030-02-02", "2030-02-03"] and copied == social_posts.ids() and count == len(copied) and linked,
           "backup: dated copy of posts and pictures (hard links), only the newest 2 kept", f"{kept} {copied}")
+    check(not backups.exists(), "backup test folder removed afterwards")
+    for option in ("--keep", "--date"):
+        result = subprocess.run([sys.executable, str(ROOT / "social_posts.py"), "backup", str(backups), option],
+                                capture_output=True, text=True, timeout=60)
+        check(result.returncode == 2 and "Traceback" not in result.stderr and "social_posts.py backup" in result.stdout
+              and not backups.exists(), f"backup {option} with no value: usage text, no traceback, nothing made",
+              f"{result.returncode} {result.stderr[-200:]}")
+
+
+def check_social_client():
+    """tools/social_api.py sends the token only over https (or to this computer), and never
+    passes it on through a redirect. Uses a tiny local server; nothing leaves this computer."""
+    import http.server
+    import threading
+
+    import social_api
+
+    print("Social posts sending tool")
+    refused = ["http://arcooling.in", "http://140.245.253.10", "HTTP://arcooling.in", "ftp://arcooling.in",
+               "arcooling.in", "https://", "http://localhost.evil.example", "http://127.0.0.1.evil.example",
+               "http://localhost@evil.example", "http://10.0.0.1:8080"]
+    allowed = ["https://arcooling.in", "https://arcooling.in/", "http://127.0.0.1:8080", "http://localhost:5000",
+               "http://[::1]:8080"]
+    wrongly = []
+    for url in refused:
+        try:
+            social_api.check_url(url)
+            wrongly.append(f"allowed {url}")
+        except social_api.ApiError:
+            pass
+    for url in allowed:
+        try:
+            social_api.check_url(url)
+        except social_api.ApiError:
+            wrongly.append(f"refused {url}")
+    check(not wrongly, "only https:// (or http to 127.0.0.1 / localhost / [::1]) is accepted", ", ".join(wrongly))
+
+    saved_env = {k: os.environ.get(k) for k in ("AR_SOCIAL_API_URL", "AR_SOCIAL_API_TOKEN")}
+    os.environ["AR_SOCIAL_API_TOKEN"] = secrets.token_urlsafe(32)
+    os.environ["AR_SOCIAL_API_URL"] = "http://arcooling.in"
+    try:
+        social_api.list_posts()
+        sent_over_http = True
+    except social_api.ApiError as error:
+        sent_over_http = False
+        message = str(error)
+    check(not sent_over_http and os.environ["AR_SOCIAL_API_TOKEN"] not in message,
+          "a plain http:// address is refused before anything is sent")
+
+    # A local server that answers every request with a redirect and records what reaches it.
+    seen = []
+
+    class Redirecting(http.server.BaseHTTPRequestHandler):
+        def answer(self):
+            seen.append((self.command, self.path, self.headers.get("Authorization")))
+            self.send_response(301 if self.path.startswith("/api/") else 200)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/moved/api/social/posts")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        do_GET = do_POST = do_DELETE = answer
+
+        def log_message(self, *args):   # keep the check output tidy
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirecting)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    os.environ["AR_SOCIAL_API_URL"] = f"http://127.0.0.1:{server.server_port}"
+    # The tool's own redirect rule, without any proxy set on this computer in the way.
+    real_opener = social_api.OPENER
+    social_api.OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), social_api.NoRedirects)
+    results = []
+    pictures = tempfile.TemporaryDirectory(prefix="ar-client-")
+    card, square = Path(pictures.name) / "card.jpg", Path(pictures.name) / "square.jpg"
+    for picture in (card, square):
+        picture.write_bytes(b"\xff\xd8\xff\xd9")   # stand-ins: the server here never reads them
+    try:
+        for name, call in (("send", lambda: social_api.send({"id": "x"}, card, square)),
+                           ("list", social_api.list_posts), ("delete", lambda: social_api.delete("2030-01-01-1"))):
+            try:
+                call()
+                results.append(f"{name}: no error")
+            except social_api.ApiError as error:
+                if "redirect" not in str(error) or os.environ["AR_SOCIAL_API_TOKEN"] in str(error):
+                    results.append(f"{name}: {error}")
+    finally:
+        social_api.OPENER = real_opener
+        pictures.cleanup()
+        server.shutdown()
+        server.server_close()
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    check(not results and len(seen) == 3 and not any(path.startswith("/moved/") for _, path, _ in seen)
+          and [method for method, _, _ in seen] == ["POST", "GET", "DELETE"],
+          "a redirect is an error: not followed, token not sent on, a POST never turns into a GET",
+          f"{results} {seen and [(m, p) for m, p, _ in seen]}")
+    check(any(isinstance(h, social_api.NoRedirects) for h in real_opener.handlers),
+          "the tool's opener uses the no-redirect rule")
 
 
 def check_static_build(site):
@@ -838,6 +957,7 @@ def main():
     check_enquiries(site)
     check_hvac(site)
     check_social(site)
+    check_social_client()
     if not args.skip_build:
         check_static_build(site)
     if args.live:

@@ -1374,6 +1374,12 @@ def social_api_auth():
                                hashlib.sha256(expected.encode()).digest())
     if scheme.lower() != "bearer" or not same:
         social_auth_failures.allow(address)   # counts the failure
+        # So a guessing attempt shows in the journal. Address and time only: what was sent
+        # may be a mistyped real token, so it is never logged. At most 10 lines per address
+        # per 15 minutes, because blocked addresses are turned away above without a line.
+        logging.getLogger("ar_cooling.social").warning(
+            "Social API: wrong token from %s at %s", address,
+            datetime.now().astimezone().isoformat(timespec="seconds"))
         response = social_api_answer(401, message="A valid token is needed (Authorization: Bearer ...).")
         response.headers["WWW-Authenticate"] = "Bearer"
         return response

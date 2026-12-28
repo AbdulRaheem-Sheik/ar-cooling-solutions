@@ -13,7 +13,8 @@ on every update) and apart from the content database (which `store.py import --r
     (AR_DATABASE_PATH; /var/lib/ar-cooling/social on the server), or else instance/social.
 
 Nothing is created until the first post is saved or listed, so the static build never makes
-folders. Log lines carry post ids only (never the token or picture data).
+folders. Log lines carry post ids only (never the token or picture data); app.py logs a
+wrong token with the address and time only.
 
 Command line (run with the same environment as the website):
     python social_posts.py list                         # posts saved on this server
@@ -421,9 +422,14 @@ def _cli(argv):
         return 0
     if command == "backup" and len(argv) > 2:
         args = argv[3:]
-        keep = int(args[args.index("--keep") + 1]) if "--keep" in args else 7
-        # --date is for testing the clean-up of old copies without waiting for real days.
-        today = date.fromisoformat(args[args.index("--date") + 1]) if "--date" in args else None
+        try:
+            keep = int(args[args.index("--keep") + 1]) if "--keep" in args else 7
+            # --date is for testing the clean-up of old copies without waiting for real days.
+            today = date.fromisoformat(args[args.index("--date") + 1]) if "--date" in args else None
+        except (IndexError, ValueError):   # option with no value, or not a number / date
+            print("--keep needs a number and --date a date (YYYY-MM-DD).\n", file=sys.stderr)
+            print(__doc__)
+            return 2
         count = backup(argv[2], keep, today)
         if count is None:
             print(f"No social posts saved on this server yet ({db_path()}); nothing to back up.")
