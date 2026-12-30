@@ -10,6 +10,15 @@ admin password are never touched:
     (login, dashboard, edit) contain no Google Analytics / Tag Manager code at all
   - the privacy page mentions Google Analytics and does not say "has no analytics"
   - every social share page (/go/<id>/) renders and its picture exists
+  - social posts API: posts sent with the token are live at /go/<id>/ at once with their
+    pictures (image/jpeg, nosniff); wrong or missing tokens, bad fields, bad targets and bad
+    pictures are refused and save nothing; repeats get 409; the admin Social posts pages list,
+    show and delete (CSRF and a confirmation needed); a re-import of the content keeps them;
+    the log names ids only (wrong tokens: address and time, never what was sent); the
+    nightly backup copy works and keeps the newest copies; a backup option with no value
+    gives the usage text
+  - social posts sending tool (tools/social_api.py): refuses plain http:// except
+    127.0.0.1 / localhost / [::1], and never follows a redirect (the token is not sent on)
   - admin: locked when logged out, login with the security token works, a wrong password
     and a form without the token are refused, the dashboard and an edit page open
   - sitemap.xml lists exactly the public pages (no admin, share or thank-you pages), each
@@ -50,7 +59,7 @@ SITEMAP_NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
 # Written out here rather than imported from app.py, so the check is an independent
 # statement of what robots.txt must say (a mistake there can hide the whole site).
 ROBOTS_TEMPLATE = "User-agent: *\nAllow: /\nDisallow: /admin\n\nSitemap: {site}/sitemap.xml\n"
-FORBIDDEN_IN_SITEMAP = ("/admin", "/go/", "/enquiry/thank-you/")
+FORBIDDEN_IN_SITEMAP = ("/admin", "/go/", "/enquiry/thank-you/", "/media/", "/api/")
 # The Google Analytics loader in base.html. Public pages must have it exactly once (twice
 # would double-count visits).
 GOOGLE_TAG = "googletagmanager.com/gtm.js?id=GTM-WZFNQQXC"
@@ -79,6 +88,9 @@ def load_app():
         # Enquiries go to a throwaway file and are never emailed during checks.
         "AR_ENQUIRIES_DB_PATH": str(temp / "enquiries.db"),
         "AR_NOTIFY_BACKEND": "log",
+        # Social posts sent through the API go to a throwaway folder, with a test token.
+        "AR_SOCIAL_DIR": str(temp / "social"),
+        "AR_SOCIAL_API_TOKEN": secrets.token_urlsafe(32),
     })
     os.environ.pop("AR_BEHIND_PROXY", None)   # HTTPS-only cookies would block the test login
     os.environ.pop("AR_STATIC_BUILD", None)
@@ -482,6 +494,356 @@ def check_hvac(site):
     check("nav-menu-about" in home and 'href="/hvac-calculators/"' in home, "About us menu links to the HVAC calculators")
 
 
+def check_social(site):
+    """Social posts sent by the posting task (API), shown in admin, and their safety rules."""
+    import io
+    import json
+    import logging
+
+    import social_posts
+
+    print("Social posts API and admin")
+    client = site.app.test_client()
+    token = os.environ["AR_SOCIAL_API_TOKEN"]
+    failures_limiter = site.social_auth_failures
+    seen_log = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            seen_log.append(record.getMessage())
+
+    capture = Capture()
+    logging.getLogger("ar_cooling").addHandler(capture)
+
+    # Real pictures of the right sizes: the first git post's card and square.
+    first = site.get_social_posts()[0]
+    card = (ROOT / "static" / "images" / "social" / first["image"]).read_bytes()
+    square = (ROOT / "static" / "images" / "social" / "square" / first["image"]).read_bytes()
+    png = next((ROOT / "static" / "images").glob("*.png")).read_bytes()
+    with site.app.test_request_context():
+        targets = site.sitemap_paths()
+    target = "/services/repair/" if "/services/repair/" in targets else next(t for t in targets if t.startswith("/services/"))
+
+    def fields(**changes):
+        post = {"id": "2030-01-15-1", "date": "2030-01-15", "kind": "service", "target": target,
+                "title": "Check post title", "description": "Check post description.", "tag": "AC Service",
+                "headline": "Check |headline", "bullets": ["One", "Two", "Three"],
+                "caption": "Line one\nLine two", "hashtags": "#arcooling #check", "photo": "services/repair.jpg"}
+        post.update(changes)
+        return {k: v for k, v in post.items() if v is not None}
+
+    def send(post, card_bytes=card, square_bytes=square, auth=token, card_name="card.jpg", **kwargs):
+        failures_limiter.hits.clear()
+        headers = {"Authorization": f"Bearer {auth}"} if auth is not None else {}
+        data = {"post": json.dumps(post)}
+        if card_bytes is not None:
+            data["card"] = (io.BytesIO(card_bytes), card_name, "image/jpeg")
+        if square_bytes is not None:
+            data["square"] = (io.BytesIO(square_bytes), "square.jpg", "image/jpeg")
+        return client.post("/api/social/posts", data=data, headers=headers, content_type="multipart/form-data", **kwargs)
+
+    def bearer(auth=token):
+        failures_limiter.hits.clear()
+        return {"Authorization": f"Bearer {auth}"}
+
+    def server_count():
+        return len(social_posts.ids())
+
+    def folder_files():
+        return sorted(str(p.relative_to(social_posts.data_dir())) for p in social_posts.data_dir().rglob("*")
+                      if p.is_file() and not p.name.startswith("posts.db"))
+
+    # Valid post: live at /go/<id>/ straight away, pictures served as JPEG (AC2, AC3)
+    response = send(fields())
+    body = response.get_json() or {}
+    check(response.status_code == 201 and body.get("share_url", "").endswith("/go/2030-01-15-1/")
+          and body.get("ignored") == ["photo"], "valid post saved (201) with its links; drawing-only fields ignored",
+          f"{response.status_code} {body}")
+    page = client.get("/go/2030-01-15-1/")
+    html_text = page.get_data(as_text=True)
+    og = re.search(r'property="og:image" content="([^"]+)"', html_text)
+    tw = re.search(r'name="twitter:image" content="([^"]+)"', html_text)
+    og_url = og.group(1) if og else ""
+    check(page.status_code == 200 and og_url == f"{site.SITE_URL}/media/social/2030-01-15-1.jpg"
+          and tw and tw.group(1) == og_url, "new post's share page opens with og:image and twitter:image", og_url)
+    picture = client.get(og_url.removeprefix(site.SITE_URL))
+    check(picture.status_code == 200 and picture.content_type == "image/jpeg"
+          and picture.headers.get("X-Content-Type-Options") == "nosniff" and picture.data == card
+          and "immutable" in picture.headers.get("Cache-Control", ""),
+          "share card served as image/jpeg, nosniff, long cache, same bytes", f"{picture.status_code} {picture.content_type}")
+    picture = client.get("/media/social/square/2030-01-15-1.jpg")
+    check(picture.status_code == 200 and picture.data == square, "square picture served")
+    check(f'location.replace("{target}")' in html_text and f'href="{target}"' in html_text
+          and f'rel="canonical" href="{site.SITE_URL}{target}"' in html_text and "noindex, follow" in html_text
+          and client.get(target).status_code == 200, "share page: noindex, canonical and redirect to the target page")
+
+    # Tokens (AC4)
+    before = server_count()
+    for label, auth in (("no token", None), ("wrong token", "x" * 43), ("token prefix", token[:-1])):
+        response = send(fields(id="2030-01-16-1", date="2030-01-16"), auth=auth)
+        check(response.status_code == 401 and token not in response.get_data(as_text=True), f"{label}: refused (401)",
+              str(response.status_code))
+    check(client.get("/api/social/posts").status_code == 401, "list without token refused (401)")
+    check(server_count() == before, "refused requests save nothing")
+    for label, value in (("unset", None), ("31 characters", "y" * 31)):
+        if value is None:
+            os.environ.pop("AR_SOCIAL_API_TOKEN")
+        else:
+            os.environ["AR_SOCIAL_API_TOKEN"] = value
+        codes = [send(fields(id="2030-01-16-1", date="2030-01-16"), auth=value or token).status_code,
+                 client.get("/api/social/posts", headers=bearer(value or token)).status_code,
+                 client.delete("/api/social/posts/2030-01-15-1", headers=bearer(value or token)).status_code]
+        check(codes == [403, 403, 403] and client.get("/").status_code == 200,
+              f"token {label}: API switched off (403), site still works", str(codes))
+    os.environ["AR_SOCIAL_API_TOKEN"] = token
+    failures_limiter.hits.clear()
+    for _ in range(failures_limiter.limit):
+        client.get("/api/social/posts", headers={"Authorization": "Bearer wrong"})
+    blocked = client.get("/api/social/posts", headers={"Authorization": f"Bearer {token}"}).status_code
+    failures_limiter.hits.clear()
+    check(blocked == 429, "after 10 wrong tokens the address is blocked, even with the right one (429)", str(blocked))
+    wrong_lines = [line for line in seen_log if "wrong token" in line]
+    # Exactly "address at time": nothing else fits the pattern, so nothing sent can be in it.
+    check(len(wrong_lines) >= failures_limiter.limit
+          and all(re.fullmatch(r"Social API: wrong token from [0-9a-fA-F.:]+ at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d", line)
+                  for line in wrong_lines),
+          "each wrong token is logged with address and time only, never what was sent",
+          f"{len(wrong_lines)} lines")
+
+    # Field checks (AC5): each refused with its field named, nothing saved
+    before, files_before = server_count(), folder_files()
+    bad = [
+        ({"id": "2026-13-40-1", "date": "2026-13-40"}, "id"), ({"id": "abc"}, "id"),
+        ({"id": "2030-01-16-0", "date": "2030-01-16"}, "id"), ({"id": "2030-01-16-1", "date": "2030-01-17"}, "date"),
+        ({"id": "2030-01-16-1", "date": "2030-01-16", "kind": "promo"}, "kind"),
+        ({"id": "2030-01-16-1", "date": "2030-01-16", "title": "T" * 91}, "title"),
+        ({"id": "2030-01-16-1", "date": "2030-01-16", "bullets": ["a", "b", "c", "d"]}, "bullets"),
+        ({"id": "2030-01-16-1", "date": "2030-01-16", "caption": "c" * 2201}, "caption"),
+    ]
+    bad += [({"id": "2030-01-16-1", "date": "2030-01-16", "target": t}, "target")
+            for t in ("https://evil.example/", "//evil.example/", "/\\evil.example", "javascript:alert(1)",
+                      target.rstrip("/"), target + "?x=1", "/no-such-page/")]
+    wrong = []
+    for changes, field in bad:
+        response = send(fields(**changes))
+        errors = (response.get_json() or {}).get("errors", {})
+        if response.status_code != 400 or field not in errors:
+            wrong.append(f"{changes} -> {response.status_code} {sorted(errors)}")
+    check(not wrong, f"{len(bad)} bad ids, dates, kinds, lengths and targets refused (400) by field", "; ".join(wrong[:3]))
+    git_id = first["id"]
+    response = send(fields(id=git_id, date=git_id[:10]))
+    check(response.status_code == 409, "an id already used in git is refused (409)", str(response.status_code))
+    response = send(fields())
+    check(response.status_code == 409, "sending the same post again is refused (409), no duplicate", str(response.status_code))
+    check(server_count() == before and folder_files() == files_before, "refused posts save nothing")
+
+    # Picture checks (AC6)
+    padded = card + b"\0" * (social_posts.MAX_PICTURE_BYTES + 1 - len(card))
+    pictures = [("PNG named .jpg", png, square), ("text file", b"just some text", square),
+                ("card and square swapped", square, card), ("card over 1 MB", padded, square),
+                ("square missing", card, None)]
+    wrong = []
+    for label, card_bytes, square_bytes in pictures:
+        response = send(fields(id="2030-01-16-1", date="2030-01-16"), card_bytes, square_bytes)
+        if response.status_code != 400:
+            wrong.append(f"{label} -> {response.status_code}")
+    check(not wrong, "bad pictures refused (PNG, text, swapped sizes, over 1 MB, missing)", "; ".join(wrong))
+    response = send(fields(id="2030-01-16-1", date="2030-01-16"),
+                    environ_overrides={"CONTENT_LENGTH": str(social_posts.MAX_REQUEST_BYTES + 1)})
+    check(response.status_code == 413, "a request declaring over 3 MB is refused before reading (413)", str(response.status_code))
+    check(server_count() == before and folder_files() == files_before, "refused pictures save nothing")
+    response = send(fields(id="2030-01-16-1", date="2030-01-16", title="<script>alert(1)</script> title"),
+                    card_name="../../app.py")
+    expected_files = sorted(files_before + ["card/2030-01-16-1.jpg", "square/2030-01-16-1.jpg"])
+    check(response.status_code == 201 and folder_files() == expected_files,
+          "an uploaded file name like ../../app.py is never used: stored as card/<id>.jpg", f"{folder_files()}")
+
+    # Lists (AC8) and text shown as text
+    response = client.get("/api/social/posts", headers=bearer())
+    listed = {p["id"]: p["source"] for p in (response.get_json() or {}).get("posts", [])}
+    check(response.status_code == 200 and listed.get("2030-01-15-1") == "server" and listed.get(git_id) == "git"
+          and len(listed) == len(site.get_social_posts()) + 2, "token list has git and server posts with their source")
+    share = client.get("/go/2030-01-16-1/").get_data(as_text=True)
+    check("&lt;script&gt;" in share and "<script>alert" not in share, "a title with <script> is shown as plain text on the share page")
+
+    # Content re-import and restart do not touch server posts (AC7)
+    result = subprocess.run([sys.executable, str(ROOT / "store.py"), "import", "--replace"],
+                            capture_output=True, text=True, cwd=ROOT, env=os.environ.copy())
+    check(result.returncode == 0 and client.get("/go/2030-01-15-1/").status_code == 200
+          and client.get("/media/social/2030-01-15-1.jpg").status_code == 200,
+          "store.py import --replace keeps server posts and pictures", (result.stderr or "")[-200:])
+
+    # Admin pages (AC9)
+    check(client.get("/admin/social").status_code == 302, "admin social posts locked when logged out")
+    admin = site.app.test_client()
+    admin.post("/admin/login", data={"csrf_token": csrf_token(admin.get("/admin/login").get_data(as_text=True)),
+                                     "username": os.environ["AR_ADMIN_USERNAME"], "password": os.environ["AR_ADMIN_PASSWORD"]})
+    check("Open social posts" in admin.get("/admin").get_data(as_text=True), "admin dashboard links to social posts")
+    listing = admin.get("/admin/social").get_data(as_text=True)
+    order = [m for m in re.findall(r'href="/admin/social/([^"/]+)"', listing)]
+    check(order == sorted(order, reverse=True) and "2030-01-15-1" in order and git_id in order
+          and "Server" in listing and "Git" in listing, "admin list: every post, newest first, storage shown")
+    check("&lt;script&gt;" in listing and "<script>alert" not in listing, "admin list shows a <script> title as text")
+    detail = admin.get("/admin/social/2030-01-15-1").get_data(as_text=True)
+    check("/media/social/2030-01-15-1.jpg" in detail and "/media/social/square/2030-01-15-1.jpg" in detail
+          and "Line one\nLine two" in detail and "#arcooling #check" in detail
+          and "/admin/social/2030-01-15-1/delete" in detail, "admin post page: both pictures, caption, hashtags and a delete form")
+    git_detail = admin.get(f"/admin/social/{git_id}").get_data(as_text=True)
+    check("view only" in git_detail and "/delete" not in git_detail, "git post page is view-only (no delete button)")
+    check(not tracking_found(listing) and not tracking_found(detail), "admin social pages load no Google tag")
+    check(admin.post("/admin/social/2030-01-15-1/delete", data={"confirm": "yes"}).status_code == 400,
+          "admin delete without the security token refused")
+    admin.post("/admin/social/2030-01-15-1/delete", data={"csrf_token": csrf_token(detail)})
+    check(client.get("/go/2030-01-15-1/").status_code == 200, "admin delete without the confirmation tick does nothing")
+    admin.post("/admin/social/2030-01-15-1/delete", data={"csrf_token": csrf_token(detail), "confirm": "yes"})
+    codes = [client.get(p).status_code for p in ("/go/2030-01-15-1/", "/media/social/2030-01-15-1.jpg",
+                                                 "/media/social/square/2030-01-15-1.jpg")]
+    check(codes == [404, 404, 404], "after admin delete: share page and both pictures give 404", str(codes))
+    admin.post(f"/admin/social/{git_id}/delete", data={"csrf_token": csrf_token(detail), "confirm": "yes"})
+    check(client.get(f"/go/{git_id}/").status_code == 200, "a git post cannot be deleted from the admin")
+
+    # Token delete (AC10)
+    response = client.delete("/api/social/posts/2030-01-16-1", headers=bearer())
+    check(response.status_code == 200 and client.get("/go/2030-01-16-1/").status_code == 404,
+          "token delete removes a server post", str(response.status_code))
+    response = client.delete(f"/api/social/posts/{git_id}", headers=bearer())
+    check(response.status_code == 403 and client.get(f"/go/{git_id}/").status_code == 200,
+          "token delete refuses a git post (403)", str(response.status_code))
+    check(client.delete("/api/social/posts/2030-01-17-1", headers=bearer()).status_code == 404, "token delete of an unknown id gives 404")
+    check(send(fields(id="2030-01-16-1", date="2030-01-16")).status_code == 409, "a deleted id can never be used again (409)")
+
+    # Log (AC11): ids only
+    logging.getLogger("ar_cooling").removeHandler(capture)
+    check(any("Social post created 2030-01-15-1" in line for line in seen_log)
+          and any("Social post deleted 2030-01-16-1" in line for line in seen_log)
+          and not any(token in line or "\ufffd" in line or "JFIF" in line for line in seen_log),
+          "log names post ids, never the token or picture data")
+
+    # Nightly backup: dated copies, only the newest kept, pictures hard-linked
+    send(fields(id="2030-01-18-1", date="2030-01-18"))
+    import sqlite3
+    # Next to the live social folder (same disk), so hard links work; removed afterwards.
+    with tempfile.TemporaryDirectory(prefix="ar-backup-", dir=social_posts.data_dir().parent) as temp_dir:
+        backups = Path(temp_dir)
+        for day in ("2030-02-01", "2030-02-02", "2030-02-03"):
+            count = social_posts.backup(backups, keep=2, today=date.fromisoformat(day))
+        kept = sorted(p.name for p in backups.iterdir())
+        copy = backups / "2030-02-03"
+        conn = sqlite3.connect(copy / "posts.db")
+        try:
+            copied = {row[0] for row in conn.execute("SELECT id FROM social_posts")}
+        finally:
+            conn.close()   # Windows cannot delete the folder while the file is open
+        linked = (copy / "card" / "2030-01-18-1.jpg").read_bytes() == card
+        if os.name != "nt":
+            linked = linked and (copy / "card" / "2030-01-18-1.jpg").stat().st_ino == social_posts.picture_file("2030-01-18-1", "card").stat().st_ino
+    check(kept == ["2030-02-02", "2030-02-03"] and copied == social_posts.ids() and count == len(copied) and linked,
+          "backup: dated copy of posts and pictures (hard links), only the newest 2 kept", f"{kept} {copied}")
+    check(not backups.exists(), "backup test folder removed afterwards")
+    for option in ("--keep", "--date"):
+        result = subprocess.run([sys.executable, str(ROOT / "social_posts.py"), "backup", str(backups), option],
+                                capture_output=True, text=True, timeout=60)
+        check(result.returncode == 2 and "Traceback" not in result.stderr and "social_posts.py backup" in result.stdout
+              and not backups.exists(), f"backup {option} with no value: usage text, no traceback, nothing made",
+              f"{result.returncode} {result.stderr[-200:]}")
+
+
+def check_social_client():
+    """tools/social_api.py sends the token only over https (or to this computer), and never
+    passes it on through a redirect. Uses a tiny local server; nothing leaves this computer."""
+    import http.server
+    import threading
+
+    import social_api
+
+    print("Social posts sending tool")
+    refused = ["http://arcooling.in", "http://140.245.253.10", "HTTP://arcooling.in", "ftp://arcooling.in",
+               "arcooling.in", "https://", "http://localhost.evil.example", "http://127.0.0.1.evil.example",
+               "http://localhost@evil.example", "http://10.0.0.1:8080"]
+    allowed = ["https://arcooling.in", "https://arcooling.in/", "http://127.0.0.1:8080", "http://localhost:5000",
+               "http://[::1]:8080"]
+    wrongly = []
+    for url in refused:
+        try:
+            social_api.check_url(url)
+            wrongly.append(f"allowed {url}")
+        except social_api.ApiError:
+            pass
+    for url in allowed:
+        try:
+            social_api.check_url(url)
+        except social_api.ApiError:
+            wrongly.append(f"refused {url}")
+    check(not wrongly, "only https:// (or http to 127.0.0.1 / localhost / [::1]) is accepted", ", ".join(wrongly))
+
+    saved_env = {k: os.environ.get(k) for k in ("AR_SOCIAL_API_URL", "AR_SOCIAL_API_TOKEN")}
+    os.environ["AR_SOCIAL_API_TOKEN"] = secrets.token_urlsafe(32)
+    os.environ["AR_SOCIAL_API_URL"] = "http://arcooling.in"
+    try:
+        social_api.list_posts()
+        sent_over_http = True
+    except social_api.ApiError as error:
+        sent_over_http = False
+        message = str(error)
+    check(not sent_over_http and os.environ["AR_SOCIAL_API_TOKEN"] not in message,
+          "a plain http:// address is refused before anything is sent")
+
+    # A local server that answers every request with a redirect and records what reaches it.
+    seen = []
+
+    class Redirecting(http.server.BaseHTTPRequestHandler):
+        def answer(self):
+            seen.append((self.command, self.path, self.headers.get("Authorization")))
+            self.send_response(301 if self.path.startswith("/api/") else 200)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/moved/api/social/posts")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        do_GET = do_POST = do_DELETE = answer
+
+        def log_message(self, *args):   # keep the check output tidy
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirecting)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    os.environ["AR_SOCIAL_API_URL"] = f"http://127.0.0.1:{server.server_port}"
+    # The tool's own redirect rule, without any proxy set on this computer in the way.
+    real_opener = social_api.OPENER
+    social_api.OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), social_api.NoRedirects)
+    results = []
+    pictures = tempfile.TemporaryDirectory(prefix="ar-client-")
+    card, square = Path(pictures.name) / "card.jpg", Path(pictures.name) / "square.jpg"
+    for picture in (card, square):
+        picture.write_bytes(b"\xff\xd8\xff\xd9")   # stand-ins: the server here never reads them
+    try:
+        for name, call in (("send", lambda: social_api.send({"id": "x"}, card, square)),
+                           ("list", social_api.list_posts), ("delete", lambda: social_api.delete("2030-01-01-1"))):
+            try:
+                call()
+                results.append(f"{name}: no error")
+            except social_api.ApiError as error:
+                if "redirect" not in str(error) or os.environ["AR_SOCIAL_API_TOKEN"] in str(error):
+                    results.append(f"{name}: {error}")
+    finally:
+        social_api.OPENER = real_opener
+        pictures.cleanup()
+        server.shutdown()
+        server.server_close()
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    check(not results and len(seen) == 3 and not any(path.startswith("/moved/") for _, path, _ in seen)
+          and [method for method, _, _ in seen] == ["POST", "GET", "DELETE"],
+          "a redirect is an error: not followed, token not sent on, a POST never turns into a GET",
+          f"{results} {seen and [(m, p) for m, p, _ in seen]}")
+    check(any(isinstance(h, social_api.NoRedirects) for h in real_opener.handlers),
+          "the tool's opener uses the no-redirect rule")
+
+
 def check_static_build(site):
     print("Static build (GitHub Pages)")
     result = subprocess.run([sys.executable, str(ROOT / "tools" / "build_static.py")],
@@ -499,6 +861,9 @@ def check_static_build(site):
     served = sitemap_entries(site.app.test_client().get("/sitemap.xml").data) or []
     check(built and {loc for loc, _ in built} == {loc for loc, _ in served},
           f"built sitemap.xml lists the same {len(built)} pages as the app")
+    # Server-created posts exist only on the live server, never in the GitHub Pages copy.
+    built_go = {p.name for p in (ROOT / "_site" / "go").iterdir()} if (ROOT / "_site" / "go").is_dir() else set()
+    check(built_go == {p["id"] for p in site.get_social_posts()}, f"static build has share pages for the {len(built_go)} git posts only")
 
 
 def fetch(url):
@@ -591,6 +956,8 @@ def main():
     check_admin(site)
     check_enquiries(site)
     check_hvac(site)
+    check_social(site)
+    check_social_client()
     if not args.skip_build:
         check_static_build(site)
     if args.live:

@@ -1,0 +1,25 @@
+# Nightly copy of the social posts (text and pictures) sent by the posting task, keeping the
+# last 7 days in /var/backups/ar-cooling/social/<date>/. Started by ar-cooling-backup.timer.
+# Installed by setup.sh. Run it now: sudo systemctl start ar-cooling-backup
+#
+# Pictures are hard-linked, so the 7 copies take almost no extra disk space. The copy is on the
+# same disk: it protects against mistakes, not against losing the server (see README.md).
+[Unit]
+Description=Back up AR Cooling Solutions social posts
+
+[Service]
+Type=oneshot
+# Runs as the website's own user, so every file it touches in /var/lib/ar-cooling stays owned
+# by the website (a root-owned database side file would stop the website saving posts).
+User=arcooling
+Group=arcooling
+EnvironmentFile=/etc/ar-cooling.env
+# The server clock is normally UTC (Oracle's Ubuntu default), where the 02:30 India-time run
+# is still the day before. India time makes each copy's folder carry the date of that night.
+Environment=TZ=Asia/Kolkata
+ExecStart=/opt/ar-cooling/.venv/bin/python /opt/ar-cooling/social_posts.py backup /var/backups/ar-cooling/social --keep 7
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+# No ProtectSystem=strict here on purpose: its separate mounts would stop the hard links
+# between /var/lib/ar-cooling and /var/backups/ar-cooling from working.

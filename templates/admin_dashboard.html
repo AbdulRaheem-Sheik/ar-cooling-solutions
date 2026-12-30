@@ -55,6 +55,18 @@
       </div>
     </section>
 
+    <section class="admin-panel" style="margin-bottom: 24px;">
+      <div class="admin-item" style="background: transparent; border: 0; padding: 0;">
+        <div>
+          <strong>Social posts</strong>
+          <span>{{ social_count.server }} sent by the posting task · {{ social_count.git }} older posts in git</span>
+        </div>
+        <div class="admin-actions">
+          <a class="edit" href="{{ url_for('admin_social') }}">Open social posts</a>
+        </div>
+      </div>
+    </section>
+
     <div class="admin-grid">
       <section class="admin-panel">
         <h2>Products</h2>

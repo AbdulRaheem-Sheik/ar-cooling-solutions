@@ -1,22 +1,37 @@
-"""Draw the images for the daily social media posts.
+"""Draw the images for the daily social media posts, and send new posts to the website.
 
-Reads data/social/posts.json and, for every post whose images are missing, draws
+New posts (the daily posting task): draw one post's two pictures into a folder outside the
+repo and send it to the live site, which publishes it at once. Nothing in the repo changes.
+
+    python tools/make_social_posts.py --post post.json --out /tmp/social --send
+    python tools/make_social_posts.py --list           # posts on the site (ids, topics)
+    python tools/make_social_posts.py --delete <id>    # remove a post sent by mistake
+
+  post.json is one post: id, date, kind, target, title, description, tag, headline, bullets,
+  caption, hashtags, and for drawing photo (under static/images/) and optionally
+  photo_position / photo_fit. It draws <out>/<id>-card.jpg (1200x630) and
+  <out>/<id>-square.jpg (1080x1080), unless they are already there. Sending needs
+  AR_SOCIAL_API_TOKEN (and AR_SOCIAL_API_URL for a test server): see tools/social_api.py.
+
+Older posts in git (data/social/posts.json): with no arguments it draws, for every post whose
+images are missing,
   static/images/social/<image>          1200x630 share card (X, Facebook, LinkedIn link preview)
   static/images/social/square/<image>   1080x1080 picture (Instagram)
-from one of the site's own photos, in the site's maroon and gold colours.
+New posts no longer go in posts.json.
+
+Pictures use one of the site's own photos, in the site's maroon and gold colours.
 
     pip install playwright      (uses the installed Chrome: set CHROME=/path/to/chrome if needed)
-    python tools/make_social_posts.py
-
-tools/build_static.py then publishes a small page per post at /go/<id>/ that carries the
-share card and sends visitors on to the post's page on the site.
 """
 
+import argparse
 import asyncio
 import html
 import json
 import os
 import shutil
+import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -86,32 +101,84 @@ def page(post, layout):
 </body></html>"""
 
 
-async def main():
+async def draw(jobs):
+    """Draw each (post, card file, square file). The scratch page goes to a temporary folder,
+    so drawing never leaves files behind in the repo."""
     from playwright.async_api import async_playwright
 
+    chrome = os.environ.get("CHROME") or shutil.which("google-chrome") or shutil.which("chromium")
+    with tempfile.TemporaryDirectory(prefix="ar-social-") as scratch_dir:
+        scratch = Path(scratch_dir) / "_draft.html"
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(executable_path=chrome, args=["--no-sandbox", "--allow-file-access-from-files"])
+            for post, card_file, square_file in jobs:
+                for layout, size, target in ((CARD, (1200, 630), card_file), (SQUARE, (1080, 1080), square_file)):
+                    Path(target).parent.mkdir(parents=True, exist_ok=True)
+                    tab = await browser.new_page(viewport={"width": size[0], "height": size[1]})
+                    scratch.write_text(page(post, layout), encoding="utf-8")
+                    await tab.goto(scratch.as_uri())
+                    await tab.wait_for_timeout(400)
+                    await tab.screenshot(path=str(target), type="jpeg", quality=88)
+                    await tab.close()
+                print("drew", Path(card_file).name, "and", Path(square_file).name)
+            await browser.close()
+
+
+def draw_git_posts():
+    """The older behaviour: pictures for the posts in data/social/posts.json."""
     posts = json.loads(POSTS.read_text(encoding="utf-8"))
-    todo = [p for p in posts if not (OUT / p["image"]).is_file() or not (OUT / "square" / p["image"]).is_file()]
+    todo = [(p, OUT / p["image"], OUT / "square" / p["image"]) for p in posts
+            if not (OUT / p["image"]).is_file() or not (OUT / "square" / p["image"]).is_file()]
     if not todo:
         print("Nothing to draw: every post already has its images.")
         return
-    (OUT / "square").mkdir(parents=True, exist_ok=True)
-    chrome = os.environ.get("CHROME") or shutil.which("google-chrome") or shutil.which("chromium")
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(executable_path=chrome, args=["--no-sandbox", "--allow-file-access-from-files"])
-        for post in todo:
-            for layout, size, target in ((CARD, (1200, 630), OUT / post["image"]),
-                                         (SQUARE, (1080, 1080), OUT / "square" / post["image"])):
-                tab = await browser.new_page(viewport={"width": size[0], "height": size[1]})
-                scratch = OUT / "_draft.html"
-                scratch.write_text(page(post, layout), encoding="utf-8")
-                await tab.goto(scratch.as_uri())
-                await tab.wait_for_timeout(400)
-                await tab.screenshot(path=str(target), type="jpeg", quality=88)
-                await tab.close()
-                scratch.unlink()
-            print("drew", post["image"])
-        await browser.close()
+    asyncio.run(draw(todo))
+
+
+def draw_and_send(post_file, out_dir, send):
+    """Draw one new post into out_dir (outside the repo) and, with send, publish it."""
+    post = json.loads(Path(post_file).read_text(encoding="utf-8"))
+    out_dir = Path(out_dir).resolve()
+    if out_dir == ROOT or ROOT in out_dir.parents:
+        sys.exit("Choose an --out folder outside the website's folder, so the repo stays unchanged.")
+    card_file, square_file = out_dir / f"{post['id']}-card.jpg", out_dir / f"{post['id']}-square.jpg"
+    if card_file.is_file() and square_file.is_file():
+        print("Pictures already drawn:", card_file.name, square_file.name)
+    else:
+        asyncio.run(draw([(post, card_file, square_file)]))
+    if not send:
+        return 0
+    import social_api
+    try:
+        return social_api.show(*social_api.send(post, card_file, square_file))
+    except social_api.ApiError as error:
+        print(error, file=sys.stderr)
+        return 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--post", metavar="FILE", help="one new post as JSON")
+    parser.add_argument("--out", metavar="DIR", help="where to draw its pictures (outside the repo)")
+    parser.add_argument("--send", action="store_true", help="send the post to the website after drawing")
+    parser.add_argument("--list", action="store_true", help="list the posts on the website")
+    parser.add_argument("--delete", metavar="ID", help="delete a post sent to the website by mistake")
+    args = parser.parse_args()
+
+    if args.list or args.delete:
+        import social_api
+        try:
+            return social_api.show(*(social_api.list_posts() if args.list else social_api.delete(args.delete)))
+        except social_api.ApiError as error:
+            print(error, file=sys.stderr)
+            return 1
+    if args.post:
+        if not args.out:
+            parser.error("--post needs --out DIR")
+        return draw_and_send(args.post, args.out, args.send)
+    draw_git_posts()
+    return 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(main())

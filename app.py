@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import html
 import json
 import logging
@@ -12,7 +13,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
-from flask import Flask, Response, abort, redirect, render_template, request, send_from_directory, session, url_for
+from flask import Flask, Response, abort, redirect, render_template, request, send_file, send_from_directory, session, url_for
 from flask_wtf.csrf import CSRFError, CSRFProtect
 
 
@@ -25,6 +26,7 @@ load_dotenv(BASE_DIR / ".env")
 import store  # noqa: E402  (after load_dotenv, so AR_DATABASE_PATH from .env applies)
 import enquiries  # noqa: E402  (saved customer enquiries and their team notifications)
 import hvac  # noqa: E402  (HVAC calculators: every formula runs on the server, see hvac/core.py)
+import social_posts  # noqa: E402  (social posts created on the server by the posting task)
 
 # Log lines (e.g. "Enquiry AR-... saved") go to the server's journal. They never contain
 # customers' details: see enquiries.py.
@@ -760,7 +762,14 @@ def admin_dashboard():
         compressor_brands=get_compressor_brands(),
         services=get_services(),
         enquiry_counts=enquiries.counts(),
+        social_count=social_counts(),
     )
+
+
+def social_counts():
+    """How many social posts are kept in git and on the server, for the dashboard."""
+    sources = [p["source"] for p in get_all_social_posts()]
+    return {"git": sources.count("git"), "server": sources.count("server")}
 
 
 @app.get("/admin/enquiries", strict_slashes=False)
@@ -798,6 +807,48 @@ def admin_enquiries_retry_failed():
     sent, failed = enquiries.retry_failed()
     session["enquiry_admin_message"] = f"Sent {sent} waiting email(s); {failed} still failing."
     return redirect(url_for("admin_enquiries"))
+
+
+# Social posts: one list of the posts in git and those sent by the posting task. Server posts
+# can be deleted here; git posts are view-only (removing one stays a git change).
+
+def find_social_post(post_id):
+    """A post from the merged list (the git one if an id is in both), or None."""
+    return next((p for p in get_all_social_posts() if p["id"] == post_id and not p.get("shadowed")), None)
+
+
+@app.get("/admin/social", strict_slashes=False)
+@admin_required
+def admin_social():
+    return render_template("admin_social.html", business=BUSINESS, posts=get_all_social_posts(),
+                           message=session.pop("social_admin_message", None))
+
+
+@app.get("/admin/social/<post_id>")
+@admin_required
+def admin_social_post(post_id):
+    post = find_social_post(post_id)
+    if post is None:
+        return redirect(url_for("admin_social"))
+    return render_template("admin_social_post.html", business=BUSINESS, post=post,
+                           share_url=f"{SITE_URL}/go/{post_id}/", message=session.pop("social_admin_message", None))
+
+
+@app.post("/admin/social/<post_id>/delete")
+@admin_required
+def admin_social_delete(post_id):
+    post = find_social_post(post_id)
+    if post is None:
+        return redirect(url_for("admin_social"))
+    if post["source"] != "server":
+        session["social_admin_message"] = f"{post_id} is stored in git and is view-only here."
+        return redirect(url_for("admin_social_post", post_id=post_id))
+    if request.form.get("confirm") != "yes":
+        session["social_admin_message"] = "Not deleted: tick the box to confirm first."
+        return redirect(url_for("admin_social_post", post_id=post_id))
+    social_posts.delete(post_id)
+    session["social_admin_message"] = f"{post_id} deleted. Links already shared for this post no longer work."
+    return redirect(url_for("admin_social"))
 
 
 ADMIN_DISABLED_MESSAGE = (
@@ -998,12 +1049,8 @@ def visit_time_text(day, time_of_day, picked):
     return f"{day_text}, {'any time' if time_of_day == 'Any time' else time_of_day}"
 
 
-def clean_text(value, limit, multiline=False):
-    """Trimmed text with control characters removed (newlines kept in multi-line boxes)."""
-    text = str(value or "")
-    allowed = "\n" if multiline else ""
-    text = "".join(ch for ch in text if ch >= " " or ch in allowed).strip()
-    return text, len(text) > limit
+# Trimmed text without control characters; shared with the social post checks.
+clean_text = social_posts.clean_text
 
 
 def check_enquiry(data):
@@ -1101,6 +1148,13 @@ class RateLimiter:
             self.hits[key] = recent
             return allowed
 
+    def blocked(self, key):
+        """True when `key` is already at the limit. Records nothing, so a counter of failures
+        can be checked before the attempt is even looked at."""
+        now = time.monotonic()
+        with self.lock:
+            return sum(1 for t in self.hits.get(key, ()) if now - t < self.window) >= self.limit
+
 
 # Generous, because many phones on one mobile network can share an internet address.
 enquiry_rate_limit = RateLimiter(limit=30, window=600)
@@ -1167,15 +1221,19 @@ def privacy():
     return render_template("privacy.html", business=BUSINESS, privacy_updated=PRIVACY_UPDATED)
 
 
-# Social media posts (data/social/posts.json, pictures drawn by tools/make_social_posts.py).
-# Each post gets a small share page at /go/<id>/: X, Facebook and LinkedIn read its tags to
-# show the post's picture as a link card, and a visitor who clicks the card is sent straight
-# on to the post's page on the site. Posts stay in the JSON file (not the content database),
-# so a new post goes live as soon as it is pushed.
+# Social media posts. Each post gets a small share page at /go/<id>/: X, Facebook and LinkedIn
+# read its tags to show the post's picture as a link card, and a visitor who clicks the card
+# is sent straight on to the post's page on the site.
+# Posts come from two places, shown together as one list:
+#   - git: data/social/posts.json, pictures in static/images/social/ (the older posts; they
+#     keep exactly the pages and picture addresses already shared)
+#   - server: sent by the daily posting task to /api/social/posts and kept outside the code
+#     folder (social_posts.py), so a new post is live at once without a git commit.
 SOCIAL_POSTS_FILE = BASE_DIR / "data" / "social" / "posts.json"
 
 
 def get_social_posts():
+    """The posts in git only (the static build and the live check rely on exactly these)."""
     if not SOCIAL_POSTS_FILE.is_file():
         return []
     return json.loads(SOCIAL_POSTS_FILE.read_text(encoding="utf-8"))
@@ -1185,10 +1243,30 @@ def social_post_image_exists(post):
     return (STATIC_DIR / "images" / "social" / post["image"]).is_file()
 
 
+def server_post_paths(post):
+    """A server post with the public addresses of its two pictures (under /media/, because
+    /static/ is the code folder, which every update resets)."""
+    return {**post, "source": "server",
+            "image_path": f"/media/social/{post['id']}.jpg",
+            "square_path": f"/media/social/square/{post['id']}.jpg"}
+
+
+def get_all_social_posts():
+    """Git and server posts together, newest first. A server post whose id is also in git is
+    marked "shadowed": the git post is the one /go/<id>/ shows."""
+    git_posts = [{**p, "source": "git",
+                  "image_path": f"/static/images/social/{p['image']}",
+                  "square_path": f"/static/images/social/square/{p['image']}"} for p in get_social_posts()]
+    git_ids = {p["id"] for p in git_posts}
+    server = [{**server_post_paths(p), "shadowed": p["id"] in git_ids} for p in social_posts.all_posts()]
+    return sorted(git_posts + server, key=lambda p: p["id"], reverse=True)
+
+
 def render_share_page(post):
     """The share page for one social post, as HTML."""
     share_url = f"{SITE_URL}/go/{post['id']}/"
-    image_url = f"{SITE_URL}/static/images/social/{post['image']}"
+    # Git posts have no image_path, so their page stays exactly as it was when first shared.
+    image_url = SITE_URL + (post.get("image_path") or f"/static/images/social/{post['image']}")
     title, description, target = (html.escape(post[k], quote=True) for k in ("title", "description", "target"))
     return f"""<!doctype html>
 <html lang="en">
@@ -1223,9 +1301,166 @@ def render_share_page(post):
 @app.get("/go/<post_id>/")
 def share_page(post_id):
     post = next((p for p in get_social_posts() if p.get("id") == post_id), None)
-    if post is None or not social_post_image_exists(post):
+    if post is not None:
+        if not social_post_image_exists(post):
+            abort(404)
+        return render_share_page(post)
+    server_post = social_posts.get(post_id)   # None for anything that is not a valid id
+    if server_post is None or social_posts.picture_path(post_id, "card") is None:
         abort(404)
-    return render_share_page(post)
+    return render_share_page(server_post_paths(server_post))
+
+
+def send_social_picture(post_id, kind):
+    path = social_posts.picture_path(post_id, kind)   # None once a post is deleted
+    if path is None:
+        abort(404)
+    response = send_file(path, mimetype="image/jpeg", max_age=31536000)
+    # A picture never changes once saved (a changed post gets a new id), so networks and
+    # browsers may keep it for a year; nosniff stops browsers treating it as anything else.
+    response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@app.get("/media/social/<post_id>.jpg")
+def social_card(post_id):
+    return send_social_picture(post_id, "card")
+
+
+@app.get("/media/social/square/<post_id>.jpg")
+def social_square(post_id):
+    return send_social_picture(post_id, "square")
+
+
+# ---- Social posts API (for the daily posting task) -----------------------------------------
+# The task cannot push to git, so it sends each post here over HTTPS. The only key is a long
+# secret token (AR_SOCIAL_API_TOKEN in /etc/ar-cooling.env and in the task's secret settings),
+# sent as "Authorization: Bearer <token>". Without a token on the server, the API is off.
+# The token is never logged, echoed or put in a page.
+
+SOCIAL_TOKEN_MIN_LENGTH = 32
+# 10 wrong tokens per address in 15 minutes, then that address is refused until the window
+# passes (checked before the token is compared, so a blocked address cannot keep guessing).
+social_auth_failures = RateLimiter(limit=10, window=900)
+
+
+def social_api_token():
+    """The server's token, read on every request; "" (API off) when unset or too short."""
+    token = os.environ.get("AR_SOCIAL_API_TOKEN", "").strip()
+    return token if len(token) >= SOCIAL_TOKEN_MIN_LENGTH else ""
+
+
+def social_api_answer(status, **body):
+    response = app.response_class(json.dumps({"ok": status < 300, **body}), status=status,
+                                  mimetype="application/json")
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def social_api_auth():
+    """None when the request carries the right token, otherwise the refusal to send back."""
+    expected = social_api_token()
+    if not expected:
+        return social_api_answer(403, message="Posting from outside is switched off on this server.")
+    address = request.remote_addr or "unknown"
+    if social_auth_failures.blocked(address):
+        return social_api_answer(429, message="Too many wrong tokens from this connection. Try again in 15 minutes.")
+    scheme, _, sent = request.headers.get("Authorization", "").partition(" ")
+    # Hashing first makes both sides the same length, so the time taken reveals neither the
+    # token's content nor its length.
+    same = hmac.compare_digest(hashlib.sha256(sent.strip().encode()).digest(),
+                               hashlib.sha256(expected.encode()).digest())
+    if scheme.lower() != "bearer" or not same:
+        social_auth_failures.allow(address)   # counts the failure
+        # So a guessing attempt shows in the journal. Address and time only: what was sent
+        # may be a mistyped real token, so it is never logged. At most 10 lines per address
+        # per 15 minutes, because blocked addresses are turned away above without a line.
+        logging.getLogger("ar_cooling.social").warning(
+            "Social API: wrong token from %s at %s", address,
+            datetime.now().astimezone().isoformat(timespec="seconds"))
+        response = social_api_answer(401, message="A valid token is needed (Authorization: Bearer ...).")
+        response.headers["WWW-Authenticate"] = "Bearer"
+        return response
+    return None
+
+
+def social_taken_ids():
+    return {p["id"] for p in get_social_posts()} | social_posts.ids() | social_posts.deleted()
+
+
+def read_picture(field, expected_size, label):
+    """(bytes, error) for one uploaded picture. Reads at most 1 MB + 1 byte, whatever was sent."""
+    upload = request.files.get(field)
+    if upload is None:
+        return None, f"The {label} picture is missing."
+    data = upload.stream.read(social_posts.MAX_PICTURE_BYTES + 1)
+    if len(data) > social_posts.MAX_PICTURE_BYTES:
+        return None, f"The {label} picture is over 1 MB."
+    if social_posts.jpeg_size(data) != expected_size:
+        return None, f"The {label} picture must be a {expected_size[0]}x{expected_size[1]} JPEG."
+    return data, None
+
+
+@app.post("/api/social/posts")
+@csrf.exempt   # no cookies are used: the token is the authorisation
+def social_api_create():
+    if (refused := social_api_auth()) is not None:
+        return refused
+    # Size is checked before anything is read (Waitress also enforces it in serve.py).
+    if request.content_length is None:
+        return social_api_answer(411, message="The request must say how long it is (Content-Length).")
+    if request.content_length > social_posts.MAX_REQUEST_BYTES:
+        return social_api_answer(413, message="The request is over 3 MB.")
+    try:
+        data = json.loads(request.form.get("post") or "")
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        return social_api_answer(400, message='Send the post\'s details as JSON in a form field called "post".')
+
+    checked = social_posts.check_post(data, set(sitemap_paths()), social_taken_ids())
+    if checked.duplicate:
+        return social_api_answer(409, message=checked.errors["id"], errors={"id": checked.errors["id"]})
+    errors = dict(checked.errors)
+    card, errors["card"] = read_picture("card", social_posts.CARD_SIZE, "share card")
+    square, errors["square"] = read_picture("square", social_posts.SQUARE_SIZE, "square")
+    errors = {field: message for field, message in errors.items() if message}
+    if errors:
+        return social_api_answer(400, message="The post was not saved. Please fix: " + ", ".join(errors) + ".",
+                                 errors=errors)
+    try:
+        social_posts.create(checked.post, card, square)
+    except social_posts.DuplicateId:
+        return social_api_answer(409, message="This id was used a moment ago. Use a new id.", errors={"id": "duplicate"})
+    post_id = checked.post["id"]
+    return social_api_answer(201, id=post_id, share_url=f"{SITE_URL}/go/{post_id}/",
+                             card_url=f"{SITE_URL}/media/social/{post_id}.jpg",
+                             square_url=f"{SITE_URL}/media/social/square/{post_id}.jpg",
+                             ignored=checked.ignored)
+
+
+@app.get("/api/social/posts")
+def social_api_list():
+    if (refused := social_api_auth()) is not None:
+        return refused
+    posts = [{key: p.get(key) for key in ("id", "date", "kind", "target", "title", "source")}
+             | {"share_url": f"{SITE_URL}/go/{p['id']}/"} for p in get_all_social_posts()]
+    # Deleted ids can never be used again, so the task needs them too.
+    return social_api_answer(200, posts=posts, deleted_ids=sorted(social_posts.deleted(), reverse=True))
+
+
+@app.delete("/api/social/posts/<post_id>")
+@csrf.exempt   # no cookies are used: the token is the authorisation
+def social_api_delete(post_id):
+    if (refused := social_api_auth()) is not None:
+        return refused
+    if any(p.get("id") == post_id for p in get_social_posts()):
+        return social_api_answer(403, message="This post is in git and can only be removed by a git change.")
+    if not social_posts.delete(post_id):
+        return social_api_answer(404, message="There is no post with this id on the server.")
+    return social_api_answer(200, id=post_id, message="Deleted. Links already shared for this post no longer work.")
 
 
 # Pages that render but should not be offered to search engines.

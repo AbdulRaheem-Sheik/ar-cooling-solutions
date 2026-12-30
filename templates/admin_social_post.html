@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{{ post.id }} | Social posts | Admin | {{ business.name }}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Sora:wght@500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+  <style>
+    .admin-page { width: min(1100px, calc(100% - 32px)); margin: 48px auto 80px; }
+    .admin-topbar { margin-bottom: 24px; }
+    .admin-topbar h1 { margin-bottom: 6px; overflow-wrap: anywhere; }
+    .notice { padding: 12px 16px; border-radius: 8px; margin-bottom: 18px; font-size: 13px; background: #eef7f0; border: 1px solid #cfe7d5; }
+    .panel { background: #fff; border: 1px solid #dbe4eb; border-radius: 10px; padding: 18px; margin-bottom: 18px; }
+    .pictures { display: grid; grid-template-columns: 1fr; gap: 18px; }
+    .pictures figure { margin: 0; }
+    .pictures img { width: 100%; height: auto; border-radius: 8px; background: #f1f4f7; display: block; }
+    .pictures figcaption { font-size: 12px; color: #647887; margin-top: 6px; }
+    .button { display: inline-flex; align-items: center; min-height: 40px; padding: 0 14px; border: 0; border-radius: 4px; background: #eaf2f8; color: #0756a8; text-decoration: none; font-family: inherit; font-size: 13px; font-weight: 700; line-height: 1; cursor: pointer; margin-top: 8px; }
+    .button.danger { background: #a11d1d; color: #fff; }
+    dl { display: grid; grid-template-columns: 140px 1fr; gap: 6px 14px; margin: 0; font-size: 14px; }
+    dt { color: #647887; }
+    dd { margin: 0; overflow-wrap: anywhere; }
+    textarea { width: 100%; min-height: 220px; font-family: inherit; font-size: 14px; line-height: 1.5; padding: 10px; border: 1px solid #dbe4eb; border-radius: 6px; }
+    .tag { display: inline-block; padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #eaf2f8; color: #0756a8; }
+    .tag.server { background: #e6f4ea; color: #1e6b34; }
+    label.confirm { display: flex; gap: 10px; align-items: flex-start; font-size: 14px; }
+    label.confirm input { margin-top: 3px; width: 18px; height: 18px; flex: none; }
+    @media (min-width: 760px) { .pictures { grid-template-columns: 1.4fr 1fr; } }
+    @media (max-width: 560px) { dl { grid-template-columns: 1fr; } dt { margin-top: 6px; } }
+  </style>
+</head>
+<body>
+  <div class="admin-page">
+    <div class="admin-topbar">
+      <p class="eyebrow"><a href="{{ url_for('admin_dashboard') }}">ADMIN PANEL</a> / <a href="{{ url_for('admin_social') }}">SOCIAL POSTS</a> / {{ post.id }}</p>
+      <h1>{{ post.title }}</h1>
+      <span class="tag {{ post.source }}">{{ 'Server' if post.source == 'server' else 'Git' }}</span>
+    </div>
+
+    {% if message %}<p class="notice" role="status">{{ message }}</p>{% endif %}
+
+    <section class="panel pictures">
+      <figure>
+        <img src="{{ post.image_path }}" alt="Share card for {{ post.title }}">
+        <figcaption>Share card, 1200x630: X, Facebook and LinkedIn show this when the link below is posted.</figcaption>
+      </figure>
+      <figure>
+        <img src="{{ post.square_path }}" alt="Square picture for {{ post.title }}">
+        <figcaption>Square picture, 1080x1080, for Instagram (about 300 KB).</figcaption>
+        <a class="button" href="{{ post.square_path }}" download="{{ post.id }}-square.jpg">Open / save for Instagram</a>
+      </figure>
+    </section>
+
+    <section class="panel">
+      <dl>
+        <dt>Link to share</dt><dd><a href="{{ share_url }}">{{ share_url }}</a></dd>
+        <dt>Sends visitors to</dt><dd><a href="{{ post.target }}">{{ post.target }}</a></dd>
+        <dt>Date</dt><dd>{{ post.date }} · {{ post.kind }}</dd>
+        <dt>Description</dt><dd>{{ post.description }}</dd>
+      </dl>
+    </section>
+
+    <section class="panel">
+      <label for="caption"><b>Caption and hashtags</b> (for Instagram: tap in the box, select all, copy)</label>
+      <textarea id="caption" readonly>{{ post.caption }}
+
+{{ post.hashtags }}</textarea>
+    </section>
+
+    {% if post.source == 'server' %}
+    <section class="panel">
+      <form method="post" action="{{ url_for('admin_social_delete', post_id=post.id) }}"
+            onsubmit="return confirm('Delete this post? Links already shared for this post will stop working.');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <label class="confirm"><input type="checkbox" name="confirm" value="yes" required>
+          I understand that links already shared for this post will stop working.</label>
+        <button type="submit" class="button danger">Delete this post</button>
+      </form>
+    </section>
+    {% else %}
+    <p class="notice">Stored in git: view only.</p>
+    {% endif %}
+  </div>
+</body>
+</html>

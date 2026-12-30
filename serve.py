@@ -16,6 +16,7 @@ import os
 
 from waitress import serve
 
+import social_posts
 from app import app
 
 
@@ -24,7 +25,11 @@ def main():
     port = int(os.environ.get("AR_PORT", "8080"))
     threads = int(os.environ.get("AR_THREADS", "8"))
     print(f"AR Cooling Solutions running at http://{host}:{port}  (Ctrl+C to stop)", flush=True)
-    serve(app, host=host, port=port, threads=threads, ident="ar-cooling")
+    # Waitress refuses any request body over 3 MB (413) before reading it, so a large upload to
+    # the social posts API cannot fill the small server's memory. No page on the site sends
+    # anything near that size.
+    serve(app, host=host, port=port, threads=threads, ident="ar-cooling",
+          max_request_body_size=social_posts.MAX_REQUEST_BYTES)
 
 
 if __name__ == "__main__":
